@@ -1,4 +1,4 @@
-name: Inspect & Build Evolution-X cnb-7.3
+name: Inspect Refs & Build Flashable Evolution-X cnb-7.3
 
 on:
   push:
@@ -9,104 +9,99 @@ permissions:
   contents: read
 
 jobs:
-  gap-audit:
+  inspect-part1-2-3:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout cnb-7.3 Fork
         uses: actions/checkout@v7
         with:
-          fetch-depth: 120
+          fetch-depth: 5
 
-      - name: Diff Missing Hardware Between 4.14 (cnb) & 7.3 (cnb-7.3)
+      - name: Dump 4.14 simtray, xiaomi-touch & 7.3 camss-camx References
         run: |
           set -euo pipefail
           git clone --depth=1 -b cnb \
             https://github.com/Evolution-X-Devices/kernel_xiaomi_raphael.git /tmp/cnb-4.14
 
           python3 - <<'PY'
-          import os, re
+          import os, subprocess
           from pathlib import Path
 
-          out = ["## Evolution-X `4.14 (cnb)` -> `7.3 (cnb-7.3)` Missing Hardware Report\n"]
+          out = ["## Blueprint Dump for Missing Parts 1, 2 & 3\n"]
+          ref414 = Path("/tmp/cnb-4.14")
 
-          # 1. Dump vendor/xiaomi/raphael.config
-          rcfg = Path("arch/arm64/configs/vendor/xiaomi/raphael.config")
-          if rcfg.exists():
-              out.append("### 1. `arch/arm64/configs/vendor/xiaomi/raphael.config`\n```ini\n" + rcfg.read_text() + "\n```\n")
+          # 1. Exact 4.14 simtray driver
+          sim_hits = [
+              p for p in ref414.rglob("*.c")
+              if "simtray" in p.name.lower() or "simtray-status" in p.read_text(errors="ignore")
+          ]
+          out.append("### 1. 4.14 `xiaomi,simtray-status` Driver Source\n")
+          for p in sim_hits[:2]:
+              out.append(f"**`{p.relative_to(ref414)}`**\n```c\n{p.read_text(errors='ignore')}\n```\n")
 
-          # 2. Dump lines 430..1756 of sm8150-xiaomi-raphael.dts (missed in first audit)
-          rdts = Path("arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts")
-          lines = rdts.read_text().splitlines()
-          tail = "\n".join(f"{i+1}: {lines[i]}" for i in range(min(430, len(lines)), len(lines)))
-          out.append(f"### 2. Rest of `sm8150-xiaomi-raphael.dts` (lines 431..{len(lines)})\n```dts\n{tail}\n```\n")
-
-          # 3. Extract every compatible string & node in 4.14 raphael overlay DTSIs
-          ref_overlay = Path("/tmp/cnb-4.14/arch/arm64/boot/dts/qcom/xiaomi/overlay/raphael")
-          if not ref_overlay.exists():
-              # fallback search
-              hits = list(Path("/tmp/cnb-4.14/arch/arm64/boot/dts").rglob("*raphael*"))
-          else:
-              hits = sorted(ref_overlay.rglob("*.dts*"))
-
-          cnb_compat = {}
-          for p in hits:
-              txt = p.read_text(errors="ignore")
-              for m in re.finditer(r'compatible\s*=\s*([^;]+);', txt):
-                  val = re.sub(r'\s+', ' ', m.group(1)).strip()
-                  cnb_compat.setdefault(val, []).append(p.name)
-
-          dts73_all = ""
-          for p in Path("arch/arm64/boot/dts/qcom").glob("*raphael*"):
-              dts73_all += "\n" + p.read_text(errors="ignore")
-
-          out.append("### 3. `4.14 raphael` `compatible` Bindings Checked Against `cnb-7.3`\n```text")
-          for comp, files in sorted(cnb_compat.items()):
-              # Check if any token from compatible exists in 7.3 raphael DTS or drivers
-              tokens = re.findall(r'"([^"]+)"', comp)
-              present = any(tok in dts73_all or tok.split(",")[-1] in dts73_all for tok in tokens)
-              status = "PORTED/MAPPED" if present else "MISSING_IN_7.3_DTS"
-              out.append(f"[{status:18}] {comp}  (from {','.join(sorted(set(files)))})")
-          out.append("```\n")
-
-          # 4. Check power/supply drivers in cnb-7.3 (smb1390 / fuel gauge / wireless / pd)
-          ps_files = sorted(str(p) for p in Path("drivers/power/supply").glob("*"))
-          out.append("### 4. `drivers/power/supply` in `cnb-7.3`\n```text\n" + "\n".join(ps_files) + "\n```\n")
-
-          # 5. Check camera / media drivers in cnb-7.3
-          cam_files = sorted(
-              str(p) for p in Path("drivers/media").rglob("*")
-              if p.is_file() and any(k in str(p).lower() for k in ["camss", "imx586", "s5k", "xiaomi", "raphael", "cci", "csiphy", "actuator", "eeprom"])
+          # 2. Exact 4.14 xiaomi-touch DTS + header/driver overview
+          xt_files = sorted(
+              p for p in (ref414 / "drivers/input/touchscreen").rglob("*xiaomi*touch*")
+              if p.is_file()
           )
-          out.append("### 5. Camera / `camss` / Sensor Drivers in `cnb-7.3`\n```text\n" + ("\n".join(cam_files) or "NONE") + "\n```\n")
+          out.append("### 2. 4.14 `xiaomi-touch` Files & DTS Node\n```text\n" +
+                     "\n".join(str(p.relative_to(ref414)) for p in xt_files) + "\n```\n")
+          r_dtsi = ref414 / "arch/arm64/boot/dts/qcom/xiaomi/overlay/raphael/raphael-sm8150.dtsi"
+          if r_dtsi.exists():
+              lines = r_dtsi.read_text(errors="ignore").splitlines()
+              for i, ln in enumerate(lines):
+                  if "xiaomi-touch" in ln or "xiaomi_touch" in ln:
+                      snippet = "\n".join(lines[max(0, i-5):min(len(lines), i+35)])
+                      out.append(f"**`raphael-sm8150.dtsi:{i+1}`**\n```dts\n{snippet}\n```\n")
+                      break
+
+          # Check if goodix_ts_raphael.c in cnb-7.3 already has any xiaomi_touch hooks
+          gr = Path("drivers/input/touchscreen/goodix_gtx8/goodix_ts_raphael.c")
+          if gr.exists():
+              out.append(f"### 3. `cnb-7.3` `goodix_ts_raphael.c` ({len(gr.read_text().splitlines())} lines)\n```c\n{gr.read_text()[:6000]}\n```\n")
+
+          # 4. How guacamole wires camss-camx in cnb-7.3 DTS + how raphael wires cameras in 4.14
+          guac_cam = sorted(Path("arch/arm64/boot/dts/qcom").glob("*guacamole*camera*"))
+          if not guac_cam:
+              guac_cam = [
+                  p for p in sorted(Path("arch/arm64/boot/dts/qcom").glob("*guacamole*"))
+                  if "imx586" in p.read_text(errors="ignore") or "camss" in p.read_text(errors="ignore")
+              ]
+          out.append("### 4. `cnb-7.3` Reference `guacamole` `camss-camx` DTS\n")
+          for p in guac_cam[:2]:
+              out.append(f"**`{p.name}`**\n```dts\n{p.read_text(errors='ignore')[:9000]}\n```\n")
+
+          rcam = ref414 / "arch/arm64/boot/dts/qcom/xiaomi/overlay/raphael/raphael-sm8150-camera-sensor.dtsi"
+          if rcam.exists():
+              out.append(f"### 5. 4.14 `raphael-sm8150-camera-sensor.dtsi` ({len(rcam.read_text().splitlines())} lines)\n```dts\n{rcam.read_text(errors='ignore')[:12000]}\n```\n")
 
           Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(out) + "\n")
           PY
 
-  build-cnb-73:
+  build-evox-cnb73:
     runs-on: ubuntu-latest
-    needs: gap-audit
     steps:
       - name: Checkout cnb-7.3 Fork
         uses: actions/checkout@v7
         with:
           fetch-depth: 1
 
-      - name: Install Clang, ccache & Build Dependencies
+      - name: Install Clang, ccache & Zip Tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang lld llvm ccache make bison flex bc libssl-dev \
-            libelf-dev pahole python3 cpio kmod xz-utils device-tree-compiler
+            libelf-dev pahole python3 cpio kmod xz-utils zip device-tree-compiler
 
       - name: Restore ccache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-evox-cnb73-${{ github.sha }}
+          key: ccache-neptune-raphael-${{ github.sha }}
           restore-keys: |
-            ccache-evox-cnb73-
+            ccache-neptune-raphael-
 
-      - name: Build Evolution-X cnb-7.3 Kernel (gki_defconfig + vendor/xiaomi/raphael.config)
+      - name: Build cnb-7.3 (neptune_defconfig + vendor/xiaomi/raphael.config) & AnyKernel3
         run: |
           set -euo pipefail
           export CCACHE_DIR="$HOME/.cache/ccache"
@@ -123,28 +118,62 @@ jobs:
           ccache -z
 
           make ARCH=arm64 LLVM=1 CC="ccache clang" O=out \
-            gki_defconfig vendor/xiaomi/raphael.config
-
-          # Prevent -g<sha> localversion churn from busting ccache across commits
+            neptune_defconfig vendor/xiaomi/raphael.config
           ./scripts/config --file out/.config -d LOCALVERSION_AUTO
           make ARCH=arm64 LLVM=1 CC="ccache clang" O=out olddefconfig
 
           make ARCH=arm64 LLVM=1 CC="ccache clang" O=out -j"$(nproc)" \
             Image.gz dtbs modules
 
+          # Check if Evolution-X AnyKernel3 repo exists or package standard raphael AK3 zip
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git /tmp/ak3
+          rm -rf /tmp/ak3/.git /tmp/ak3/modules
+          cat > /tmp/ak3/anykernel.sh << 'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=Evolution-X raphael Linux 7.3
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=raphael
+          device.name2=raphaelin
+          supported.versions=
+          supported.patchlevels=
+          '; }
+          block=/dev/block/bootdevice/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          if [ -f "$home/dtbo.img" ]; then
+            ui_print "Flashing 7.3 board-id DTBO...";
+            dd if="$home/dtbo.img" of=/dev/block/bootdevice/by-name/dtbo bs=4096;
+          fi;
+          EOF
+
+          cp out/arch/arm64/boot/Image.gz /tmp/ak3/Image.gz
+          cp out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb /tmp/ak3/dtb
+
           {
-            echo "## Evolution-X \`cnb-7.3\` Build Verification"
+            echo "## Evolution-X \`neptune_defconfig + raphael.config\` Build Summary"
             echo '```text'
             ccache -s
             ls -lh out/arch/arm64/boot/Image* out/arch/arm64/boot/dts/qcom/*raphael*
+            grep '^CONFIG_MODULES=' out/.config || echo "Monolithic kernel (no modules needed)"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload Evolution-X cnb-7.3 Kernel Artifacts
+          (cd /tmp/ak3 && zip -r9 "$OLDPWD/out/EvolutionX-raphael-cnb-7.3-AK3.zip" .)
+
+      - name: Upload Flashable Artifacts
         uses: actions/upload-artifact@v7
         with:
           name: evox-raphael-cnb-7.3-${{ github.sha }}
           path: |
-            out/arch/arm64/boot/Image
+            out/EvolutionX-raphael-cnb-7.3-AK3.zip
             out/arch/arm64/boot/Image.gz
             out/arch/arm64/boot/dts/qcom/*raphael*.dtb*
