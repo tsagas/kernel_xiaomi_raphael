@@ -1,4 +1,4 @@
-name: Inspect Refs & Build Flashable Evolution-X cnb-7.3
+name: Port Part 1 (simtray), Dump Part 2/3 & Build Evolution-X cnb-7.3
 
 on:
   push:
@@ -6,10 +6,10 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  inspect-part1-2-3:
+  dump-part2-and-3:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout cnb-7.3 Fork
@@ -17,68 +17,72 @@ jobs:
         with:
           fetch-depth: 5
 
-      - name: Dump 4.14 simtray, xiaomi-touch & 7.3 camss-camx References
+      - name: Dump 4.14 gpio112, xiaomi_touch & Base guacamole Camera Blueprints
         run: |
           set -euo pipefail
           git clone --depth=1 -b cnb \
             https://github.com/Evolution-X-Devices/kernel_xiaomi_raphael.git /tmp/cnb-4.14
 
           python3 - <<'PY'
-          import os, subprocess
+          import os, re
           from pathlib import Path
 
-          out = ["## Blueprint Dump for Missing Parts 1, 2 & 3\n"]
+          out = ["## Blueprint Dump for Part 1 Pinctrl Check, Part 2 (`xiaomi-touch`) & Part 3 (`camss-camx`)\n"]
           ref414 = Path("/tmp/cnb-4.14")
 
-          # 1. Exact 4.14 simtray driver
-          sim_hits = [
-              p for p in ref414.rglob("*.c")
-              if "simtray" in p.name.lower() or "simtray-status" in p.read_text(errors="ignore")
-          ]
-          out.append("### 1. 4.14 `xiaomi,simtray-status` Driver Source\n")
-          for p in sim_hits[:2]:
-              out.append(f"**`{p.relative_to(ref414)}`**\n```c\n{p.read_text(errors='ignore')}\n```\n")
-
-          # 2. Exact 4.14 xiaomi-touch DTS + header/driver overview
-          xt_files = sorted(
-              p for p in (ref414 / "drivers/input/touchscreen").rglob("*xiaomi*touch*")
-              if p.is_file()
-          )
-          out.append("### 2. 4.14 `xiaomi-touch` Files & DTS Node\n```text\n" +
-                     "\n".join(str(p.relative_to(ref414)) for p in xt_files) + "\n```\n")
-          r_dtsi = ref414 / "arch/arm64/boot/dts/qcom/xiaomi/overlay/raphael/raphael-sm8150.dtsi"
-          if r_dtsi.exists():
-              lines = r_dtsi.read_text(errors="ignore").splitlines()
+          # 1. Check gpio112 bias in 4.14 raphael-pinctrl.dtsi
+          pinctrl_hits = []
+          for p in (ref414 / "arch/arm64/boot/dts").rglob("*raphael*"):
+              lines = p.read_text(errors="ignore").splitlines()
               for i, ln in enumerate(lines):
-                  if "xiaomi-touch" in ln or "xiaomi_touch" in ln:
-                      snippet = "\n".join(lines[max(0, i-5):min(len(lines), i+35)])
-                      out.append(f"**`raphael-sm8150.dtsi:{i+1}`**\n```dts\n{snippet}\n```\n")
-                      break
+                  if "gpio112" in ln or "112" in ln and "sim" in ln.lower():
+                      pinctrl_hits.append(f"`{p.name}:{i+1}`\n```dts\n" + "\n".join(lines[max(0,i-4):min(len(lines),i+12)]) + "\n```")
+          out.append("### 1. 4.14 `gpio112` Pinctrl Check\n" + ("\n".join(pinctrl_hits[:3]) or "No explicit pinctrl node for gpio112 in raphael DTS (uses hardware pull / default TLMM state).") + "\n")
 
-          # Check if goodix_ts_raphael.c in cnb-7.3 already has any xiaomi_touch hooks
+          # 2. Find where xiaomi-touch lives anywhere in 4.14 drivers/ and include/
+          xt_hits = []
+          for sub in ["drivers", "include"]:
+              for p in (ref414 / sub).rglob("*"):
+                  if p.is_file() and p.suffix in (".c", ".h"):
+                      txt = p.read_text(errors="ignore")
+                      if "xiaomi-touch" in txt or "xiaomi_touch" in p.name:
+                          xt_hits.append(p)
+          out.append("### 2. All 4.14 `xiaomi-touch` Source/Header Files\n```text\n" +
+                     "\n".join(str(p.relative_to(ref414)) for p in sorted(set(xt_hits))) + "\n```\n")
+          for p in sorted(set(xt_hits))[:3]:
+              out.append(f"**`{p.relative_to(ref414)}`**\n```c\n{p.read_text(errors='ignore')[:7000]}\n```\n")
+
+          # 3. Dump lines 220..432 of cnb-7.3 goodix_ts_raphael.c (to see sysfs interface dev already built!)
           gr = Path("drivers/input/touchscreen/goodix_gtx8/goodix_ts_raphael.c")
           if gr.exists():
-              out.append(f"### 3. `cnb-7.3` `goodix_ts_raphael.c` ({len(gr.read_text().splitlines())} lines)\n```c\n{gr.read_text()[:6000]}\n```\n")
+              glines = gr.read_text().splitlines()
+              out.append("### 3. Tail of `cnb-7.3` `goodix_ts_raphael.c` (lines 220..end)\n```c\n" +
+                         "\n".join(glines[219:]) + "\n```\n")
 
-          # 4. How guacamole wires camss-camx in cnb-7.3 DTS + how raphael wires cameras in 4.14
-          guac_cam = sorted(Path("arch/arm64/boot/dts/qcom").glob("*guacamole*camera*"))
-          if not guac_cam:
-              guac_cam = [
-                  p for p in sorted(Path("arch/arm64/boot/dts/qcom").glob("*guacamole*"))
-                  if "imx586" in p.read_text(errors="ignore") or "camss" in p.read_text(errors="ignore")
-              ]
-          out.append("### 4. `cnb-7.3` Reference `guacamole` `camss-camx` DTS\n")
-          for p in guac_cam[:2]:
-              out.append(f"**`{p.name}`**\n```dts\n{p.read_text(errors='ignore')[:9000]}\n```\n")
+          # 4. Base sm8150-oneplus-guacamole-camera.dtsi (not guacamoleb override) + tail of 4.14 raphael camera
+          gcam = Path("arch/arm64/boot/dts/qcom/sm8150-oneplus-guacamole-camera.dtsi")
+          if gcam.exists():
+              out.append(f"### 4. Base `sm8150-oneplus-guacamole-camera.dtsi` ({len(gcam.read_text().splitlines())} lines)\n```dts\n{gcam.read_text()[:11000]}\n```\n")
 
           rcam = ref414 / "arch/arm64/boot/dts/qcom/xiaomi/overlay/raphael/raphael-sm8150-camera-sensor.dtsi"
           if rcam.exists():
-              out.append(f"### 5. 4.14 `raphael-sm8150-camera-sensor.dtsi` ({len(rcam.read_text().splitlines())} lines)\n```dts\n{rcam.read_text(errors='ignore')[:12000]}\n```\n")
+              rlines = rcam.read_text(errors="ignore").splitlines()
+              out.append(f"### 5. Tail of 4.14 `raphael-sm8150-camera-sensor.dtsi` (lines 330..{len(rlines)})\n```dts\n" +
+                         "\n".join(rlines[329:]) + "\n```\n")
+
+          # 6. Identify exact 4 sensor + actuator + eeprom chip names from 4.14 / vendor camera XML hints
+          out.append("### 6. `cnb-7.3` `camss-camx` Bindings & Supported Sensors\n```text")
+          for p in sorted(Path("drivers/media").rglob("*.c")):
+              if "camss-camx" in p.name or p.name in ("imx586.c", "s5k3m5.c"):
+                  comps = re.findall(r'\.compatible\s*=\s*"([^"]+)"', p.read_text(errors="ignore"))
+                  if comps:
+                      out.append(f"{p}: {comps}")
+          out.append("```\n")
 
           Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(out) + "\n")
           PY
 
-  build-evox-cnb73:
+  wire-and-build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout cnb-7.3 Fork
@@ -86,7 +90,41 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Install Clang, ccache & Zip Tools
+      - name: Auto-Wire XIAOMI_SIMTRAY Kconfig & Makefile
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          kc = Path("drivers/misc/Kconfig")
+          ktxt = kc.read_text()
+          if "config XIAOMI_SIMTRAY" not in ktxt:
+              block = (
+                  'config XIAOMI_SIMTRAY\n'
+                  '\ttristate "Xiaomi SIM tray status driver"\n'
+                  '\tdepends on GPIOLIB && OF\n'
+                  '\thelp\n'
+                  '\t  Expose /sys/devices/platform/soc/soc:simtray/status on Xiaomi phones.\n'
+              )
+              idx = ktxt.rfind("\nendmenu")
+              ktxt = (ktxt[:idx] + "\n\n" + block + ktxt[idx:]) if idx != -1 else (ktxt + "\n" + block)
+              kc.write_text(ktxt)
+
+          mf = Path("drivers/misc/Makefile")
+          mtxt = mf.read_text()
+          if "xiaomi_simtray.o" not in mtxt:
+              mf.write_text(mtxt.rstrip() + "\nobj-$(CONFIG_XIAOMI_SIMTRAY)\t+= xiaomi_simtray.o\n")
+          PY
+
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add drivers/misc/Kconfig drivers/misc/Makefile
+            git commit -m "misc: Wire CONFIG_XIAOMI_SIMTRAY into Kconfig and Makefile [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+      - name: Install Clang, ccache & Build Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -101,7 +139,7 @@ jobs:
           restore-keys: |
             ccache-neptune-raphael-
 
-      - name: Build cnb-7.3 (neptune_defconfig + vendor/xiaomi/raphael.config) & AnyKernel3
+      - name: Build cnb-7.3 + Verify Part 1 (`xiaomi_simtray`) & Package AK3
         run: |
           set -euo pipefail
           export CCACHE_DIR="$HOME/.cache/ccache"
@@ -122,10 +160,22 @@ jobs:
           ./scripts/config --file out/.config -d LOCALVERSION_AUTO
           make ARCH=arm64 LLVM=1 CC="ccache clang" O=out olddefconfig
 
-          make ARCH=arm64 LLVM=1 CC="ccache clang" O=out -j"$(nproc)" \
-            Image.gz dtbs modules
+          grep -q '^CONFIG_XIAOMI_SIMTRAY=y' out/.config || {
+            echo "ERROR: CONFIG_XIAOMI_SIMTRAY=y missing from out/.config!" >&2
+            exit 1
+          }
 
-          # Check if Evolution-X AnyKernel3 repo exists or package standard raphael AK3 zip
+          make ARCH=arm64 LLVM=1 CC="ccache clang" O=out -j"$(nproc)" \
+            Image.gz dtbs
+
+          test -f out/drivers/misc/xiaomi_simtray.o || {
+            echo "ERROR: out/drivers/misc/xiaomi_simtray.o was not built!" >&2
+            exit 1
+          }
+
+          SIM_DT="$(dtc -I dtb -O dts out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb 2>/dev/null \
+            | grep -n -A 7 'simtray {' || true)"
+
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git /tmp/ak3
           rm -rf /tmp/ak3/.git /tmp/ak3/modules
           cat > /tmp/ak3/anykernel.sh << 'EOF'
@@ -149,30 +199,26 @@ jobs:
           . tools/ak3-core.sh;
           split_boot;
           flash_boot;
-          if [ -f "$home/dtbo.img" ]; then
-            ui_print "Flashing 7.3 board-id DTBO...";
-            dd if="$home/dtbo.img" of=/dev/block/bootdevice/by-name/dtbo bs=4096;
-          fi;
           EOF
 
           cp out/arch/arm64/boot/Image.gz /tmp/ak3/Image.gz
           cp out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb /tmp/ak3/dtb
+          (cd /tmp/ak3 && zip -r9 "$OLDPWD/out/EvolutionX-raphael-cnb-7.3-AK3.zip" .)
 
           {
-            echo "## Evolution-X \`neptune_defconfig + raphael.config\` Build Summary"
+            echo "## Part 1 (\`xiaomi_simtray\`) Build Verification"
             echo '```text'
             ccache -s
-            ls -lh out/arch/arm64/boot/Image* out/arch/arm64/boot/dts/qcom/*raphael*
-            grep '^CONFIG_MODULES=' out/.config || echo "Monolithic kernel (no modules needed)"
+            ls -lh out/drivers/misc/xiaomi_simtray.o out/EvolutionX-raphael-cnb-7.3-AK3.zip
+            echo "--- DTB simtray node ---"
+            echo "$SIM_DT"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-          (cd /tmp/ak3 && zip -r9 "$OLDPWD/out/EvolutionX-raphael-cnb-7.3-AK3.zip" .)
-
-      - name: Upload Flashable Artifacts
+      - name: Upload Evolution-X 7.3 AnyKernel3 & Images
         uses: actions/upload-artifact@v7
         with:
-          name: evox-raphael-cnb-7.3-${{ github.sha }}
+          name: evox-raphael-cnb-7.3-part1-${{ github.sha }}
           path: |
             out/EvolutionX-raphael-cnb-7.3-AK3.zip
             out/arch/arm64/boot/Image.gz
