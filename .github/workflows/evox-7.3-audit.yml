@@ -1,0 +1,76 @@
+name: Inspect & Build Evolution-X cnb-7.3
+
+on:
+  push:
+    branches: [ "cnb-7.3*" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit-cnb-73:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout cnb-7.3 Fork (Last 60 Commits)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 60
+
+      - name: Audit Maintainer Commits, Defconfigs & raphael DTS
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+
+          out = ["## Evolution-X `cnb-7.3` Baseline Audit\n"]
+
+          # 1. Recent commits by Evolution-X dev
+          log = subprocess.check_output(
+              ["git", "log", "-n", "65", "--oneline"], text=True
+          ).strip()
+          out.append("### 1. Last 65 Commits on `cnb-7.3`\n```text\n" + log + "\n```\n")
+
+          # 2. Available arm64 configs / fragments
+          cfg_dir = Path("arch/arm64/configs")
+          cfgs = sorted(
+              str(p.relative_to(cfg_dir))
+              for p in cfg_dir.rglob("*")
+              if p.is_file() and any(k in p.name.lower() for k in ["raphael", "sm8150", "evox", "gki", "android", "xiaomi", "msmnile"])
+          )
+          out.append("### 2. Matching `arch/arm64/configs` Files\n```text\n" + ("\n".join(cfgs) or " Only standard defconfig found") + "\n```\n")
+
+          # 3. Existing Xiaomi / raphael DTS files
+          dts_dir = Path("arch/arm64/boot/dts")
+          dts_files = sorted(
+              str(p.relative_to(dts_dir))
+              for p in dts_dir.rglob("*raphael*")
+              if p.is_file()
+          )
+          common_files = sorted(
+              str(p.relative_to(dts_dir))
+              for p in dts_dir.rglob("*sm8150*xiaomi*")
+              if p.is_file()
+          )
+          all_dts = sorted(set(dts_files + common_files))
+          out.append("### 3. `raphael` / `sm8150-xiaomi` DTS Files Present\n```text\n" + ("\n".join(all_dts) or "NONE") + "\n```\n")
+
+          # 4. Dump current raphael DTS files verbatim so we see what is already ported vs missing
+          for rel in all_dts[:4]:
+              p = dts_dir / rel
+              txt = p.read_text(errors="ignore")
+              out.append(f"### 4. Contents of `{rel}` ({len(txt.splitlines())} lines)\n```dts\n{txt[:14000]}\n```\n")
+
+          # 5. Check custom Xiaomi drivers already added in drivers/
+          custom_hits = []
+          for sub in ["drivers/misc", "drivers/input", "drivers/nfc", "drivers/iio", "drivers/power", "drivers/gpu/drm/panel", "sound/soc/qcom"]:
+              sp = Path(sub)
+              if sp.exists():
+                  for p in sorted(sp.rglob("*")):
+                      if p.is_file() and any(k in p.name.lower() for k in ["xiaomi", "raphael", "drv8846", "ak09970", "akm09970", "ea8076", "goodix", "fts", "tfa98", "nq-nci"]):
+                          custom_hits.append(str(p))
+          out.append("### 5. Relevant Hardware Drivers Already in `cnb-7.3`\n```text\n" + ("\n".join(custom_hits) or "NONE") + "\n```\n")
+
+          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(out) + "\n")
+          PY
