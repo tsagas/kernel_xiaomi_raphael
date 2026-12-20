@@ -1,4 +1,4 @@
-name: Update & Audit Evolution-X cnb-7.3
+name: Update and Audit Evolution-X cnb-7.3
 
 on:
   push:
@@ -17,36 +17,77 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Wire CAMX_SENSORS Kconfig & Verify DTS Include
+      - name: Wire RAPHAEL_VCM Kconfig Makefile and Lens Notify Hook
         run: |
           set -euo pipefail
           python3 - <<'PY'
           from pathlib import Path
 
-          # Ensure VIDEO_QCOM_CAMSS_CAMX_SENSORS enables when VIDEO_RAPHAEL_CAMX_SENSOR=y
+          # 1. drivers/media/i2c/Kconfig: add VIDEO_RAPHAEL_VCM
+          kc = Path("drivers/media/i2c/Kconfig")
+          ktxt = kc.read_text()
+          if "config VIDEO_RAPHAEL_VCM" not in ktxt:
+              block = (
+                  'config VIDEO_RAPHAEL_VCM\n'
+                  '\tbool "Xiaomi raphael CamX lens actuator (VCM)"\n'
+                  '\tdepends on I2C && VIDEO_DEV && VIDEO_QCOM_CAMSS_CAMX\n'
+                  '\tselect VIDEO_V4L2_SUBDEV_API\n'
+                  '\thelp\n'
+                  '\t  Dynamic CCI V4L2 lens subdev for Xiaomi raphael wide and telephoto VCMs.\n'
+              )
+              idx = ktxt.rfind("\nendmenu")
+              ktxt = (ktxt[:idx] + "\n\n" + block + ktxt[idx:]) if idx != -1 else (ktxt + "\n" + block)
+              kc.write_text(ktxt)
+
+          # 2. drivers/media/i2c/Makefile: add raphael-vcm.o
+          mf = Path("drivers/media/i2c/Makefile")
+          mtxt = mf.read_text()
+          if "raphael-vcm.o" not in mtxt:
+              mf.write_text(mtxt.rstrip() + "\nobj-$(CONFIG_VIDEO_RAPHAEL_VCM) += raphael-vcm.o\n")
+
+          # 3. drivers/media/platform/qcom/camss/Kconfig: allow CAMX_ACTUATOR with VIDEO_RAPHAEL_VCM=y
           ck = Path("drivers/media/platform/qcom/camss/Kconfig")
           ck_txt = ck.read_text()
-          target = "\tdefault y if VIDEO_IMX481=y || VIDEO_GC5035"
-          addition = "\tdefault y if VIDEO_RAPHAEL_CAMX_SENSOR=y"
-          if addition not in ck_txt and target in ck_txt:
-              ck.write_text(ck_txt.replace(target, target + "\n" + addition, 1))
+          old_act = "depends on VIDEO_QCOM_CAMSS_CAMX_SENSORS && VIDEO_GUACAMOLE_VCM=y"
+          new_act = "depends on VIDEO_QCOM_CAMSS_CAMX_SENSORS && (VIDEO_GUACAMOLE_VCM=y || VIDEO_RAPHAEL_VCM=y)"
+          if old_act in ck_txt:
+              ck_txt = ck_txt.replace(old_act, new_act, 1)
+              ck.write_text(ck_txt)
 
-          main_dts = Path("arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts")
-          m_dts = main_dts.read_text()
-          inc_line = '#include "sm8150-xiaomi-raphael-camera.dtsi"'
-          if inc_line not in m_dts:
-              main_dts.write_text(m_dts.rstrip() + "\n" + inc_line + "\n")
+          # 4. drivers/media/platform/qcom/camss/camss-camx.c: hook RAPHAEL_VCM_REGISTERED/UNREGISTERED
+          ccx = Path("drivers/media/platform/qcom/camss/camss-camx.c")
+          ctxt = ccx.read_text()
+          if "raphael-vcm.h" not in ctxt:
+              ctxt = ctxt.replace(
+                  "#include <media/i2c/guacamole-vcm.h>",
+                  "#include <media/i2c/guacamole-vcm.h>\n#include <media/i2c/raphael-vcm.h>",
+                  1,
+              )
+              ctxt = ctxt.replace(
+                  "\tcase GUACAMOLE_VCM_REGISTERED:",
+                  "\tcase GUACAMOLE_VCM_REGISTERED:\n\tcase RAPHAEL_VCM_REGISTERED:",
+                  1,
+              )
+              ctxt = ctxt.replace(
+                  "\tcase GUACAMOLE_VCM_UNREGISTERED:",
+                  "\tcase GUACAMOLE_VCM_UNREGISTERED:\n\tcase RAPHAEL_VCM_UNREGISTERED:",
+                  1,
+              )
+              ccx.write_text(ctxt)
           PY
 
           if ! git diff --quiet; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add drivers/media/platform/qcom/camss/Kconfig arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
-            git commit -m "media: qcom: camss: Enable CAMX_SENSORS for VIDEO_RAPHAEL_CAMX_SENSOR [skip ci]"
+            git add drivers/media/i2c/Kconfig \
+                    drivers/media/i2c/Makefile \
+                    drivers/media/platform/qcom/camss/Kconfig \
+                    drivers/media/platform/qcom/camss/camss-camx.c
+            git commit -m "media: qcom: camss: Wire VIDEO_RAPHAEL_VCM into CamX actuator [skip ci]"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
 
-      - name: Install Clang, ccache & Build Dependencies
+      - name: Install Clang ccache and Build Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -61,7 +102,7 @@ jobs:
           restore-keys: |
             ccache-neptune-raphael-
 
-      - name: "Build cnb-7.3 (Part 3D - 4x Sensors Wired) & Generate Compact Report"
+      - name: Build cnb-7.3 Part 3E Full CamX Stack and Generate Compact Report
         run: |
           set -euo pipefail
           export CCACHE_DIR="$HOME/.cache/ccache"
@@ -82,7 +123,12 @@ jobs:
           ./scripts/config --file out/.config -d LOCALVERSION_AUTO
           make ARCH=arm64 LLVM=1 CC="ccache clang" O=out olddefconfig
 
-          for sym in CONFIG_VIDEO_RAPHAEL_CAMX_SENSOR CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS; do
+          for sym in \
+            CONFIG_XIAOMI_SIMTRAY \
+            CONFIG_VIDEO_RAPHAEL_CAMX_SENSOR \
+            CONFIG_VIDEO_RAPHAEL_VCM \
+            CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS \
+            CONFIG_VIDEO_QCOM_CAMSS_CAMX_ACTUATOR; do
             grep -q "^${sym}=y" out/.config || {
               echo "ERROR: ${sym}=y missing from out/.config!" >&2
               exit 1
@@ -93,9 +139,13 @@ jobs:
             Image.gz dtbs
 
           for obj in \
+            out/drivers/misc/xiaomi_simtray.o \
             out/drivers/media/i2c/raphael-camx-sensor.o \
+            out/drivers/media/i2c/raphael-vcm.o \
             out/drivers/media/platform/qcom/camss/camss-camx-sensor.o \
-            out/drivers/media/platform/qcom/camss/camss-camx-packet.o; do
+            out/drivers/media/platform/qcom/camss/camss-camx-eeprom.o \
+            out/drivers/media/platform/qcom/camss/camss-camx-actuator.o \
+            out/drivers/media/platform/qcom/camss/camss-camx-flash.o; do
             test -f "$obj" || { echo "ERROR: Missing $obj!" >&2; exit 1; }
           done
 
@@ -132,38 +182,45 @@ jobs:
           import os, subprocess
           from pathlib import Path
 
-          out = ["## Compact Run Report (Part 3D: 4x Sensors Wired)\n"]
+          out = ["## Compact Run Report (Part 3E Full CamX Stack Complete)\n"]
 
           cc = subprocess.check_output(["ccache", "-s"], text=True).strip()
           objs = subprocess.check_output(
               ["ls", "-lh",
+               "out/drivers/misc/xiaomi_simtray.o",
                "out/drivers/media/i2c/raphael-camx-sensor.o",
+               "out/drivers/media/i2c/raphael-vcm.o",
                "out/drivers/media/platform/qcom/camss/camss-camx-sensor.o",
-               "out/drivers/media/platform/qcom/camss/camss-camx-packet.o",
+               "out/drivers/media/platform/qcom/camss/camss-camx-eeprom.o",
+               "out/drivers/media/platform/qcom/camss/camss-camx-actuator.o",
+               "out/drivers/media/platform/qcom/camss/camss-camx-flash.o",
                "out/EvolutionX-raphael-cnb-7.3-AK3.zip"],
               text=True,
           ).strip()
-          out.append("### 1. Build Outputs & ccache\n```text\n" + objs + "\n---\n" + cc + "\n```\n")
+          out.append("### 1. Verified Built Objects & AK3 Zip\n```text\n" + objs + "\n---\n" + cc + "\n```\n")
 
           dtb = subprocess.check_output(
               ["dtc", "-I", "dtb", "-O", "dts", "out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb"],
               text=True, stderr=subprocess.DEVNULL,
           )
           dlines = dtb.splitlines()
-          sensor_hits = []
+          vcm_hits = []
           for i, ln in enumerate(dlines):
-              if "xiaomi,raphael-" in ln and any(s in ln for s in ["imx586", "s5k3m5", "s5k3t2", "s5k3l6"]):
-                  sensor_hits.extend(dlines[max(0, i-1):min(len(dlines), i+12)])
-                  sensor_hits.append("---")
-          out.append("### 2. Verified 4x Camera Sensor Nodes in DTB\n```dts\n" +
-                     ("\n".join(sensor_hits) or "NONE FOUND") + "\n```\n")
+              if "xiaomi,raphael-wide-vcm" in ln or "xiaomi,raphael-tele-vcm" in ln or "focus-actuator" in ln:
+                  vcm_hits.extend(dlines[max(0, i-1):min(len(dlines), i+6)])
+                  vcm_hits.append("---")
+          out.append("### 2. Verified VCM Lens & Focus-Actuator DTB Links\n```dts\n" +
+                     ("\n".join(vcm_hits) or "NONE FOUND") + "\n```\n")
+
+          dtbo_files = [str(p) for p in Path("out/arch/arm64/boot/dts/qcom").glob("*raphael*")]
+          out.append("### 3. Compiled Raphael DTB/DTBO Files\n```text\n" + "\n".join(sorted(dtbo_files)) + "\n```\n")
 
           report = "\n".join(out) + "\n"
           Path("out/compact-report.txt").write_text(report)
           Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(report)
           PY
 
-      - name: Upload Compact Report, AnyKernel3 & Images
+      - name: Upload Compact Report AnyKernel3 and Images
         uses: actions/upload-artifact@v7
         with:
           name: evox-raphael-cnb-7.3-${{ github.sha }}
