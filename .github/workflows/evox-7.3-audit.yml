@@ -1,4 +1,4 @@
-name: Dump camss-camx Internals & 5.4 Delta for Part 3 Cameras
+name: Auto-Patch camss-camx-flash, Build Part 3A & Dump Part 3B
 
 on:
   push:
@@ -6,10 +6,10 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  dump-camx-blueprint:
+  dump-part3b-exact:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout cnb-7.3 Fork
@@ -17,87 +17,206 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Dump camss-camx Drivers, Base Camera DTSI & 5.4 Extra Drivers
+      - name: Dump OnePlus 7 Series CAMSS/ICP/CCI & IMX586/S5K3M5/VCM Headers
         run: |
           set -euo pipefail
-          git clone --depth=1 -b MI_RAPHAEL_5.4 \
-            https://github.com/GengWei1997/android_kernel_xiaomi_sm8150_5.4.git /tmp/ref-5.4
-
           python3 - <<'PY'
-          import os, re
+          import os
           from pathlib import Path
 
-          out = ["## Part 3 Camera (`camss-camx`) & 5.4 Delta Blueprint\n"]
+          out = ["## Part 3B Exact `camss` / `icp` / `imx586` / `s5k3m5` / `vcm` Blueprint\n"]
 
-          # 1. Find ALL camera-related DTSI files in cnb-7.3 arch/arm64/boot/dts/qcom
-          qcom_dts = Path("arch/arm64/boot/dts/qcom")
-          cam_dts_files = []
-          for p in sorted(qcom_dts.glob("*.dts*")):
-              if not p.is_file():
-                  continue
-              txt = p.read_text(errors="ignore")
-              if any(k in txt for k in ["guacamole-imx586", "guacamole-s5k3m5", "&camss", "cci0_i2c0"]):
-                  if "sm8150.dtsi" not in p.name:
-                      cam_dts_files.append(p)
-
-          out.append("### 1. `cnb-7.3` Camera Reference DTS Files Found\n```text\n" +
-                     "\n".join(p.name for p in cam_dts_files) + "\n```\n")
-
-          for p in cam_dts_files:
-              if p.name != "sm8150-oneplus-guacamoleb-camera.dtsi":
-                  txt = p.read_text(errors="ignore")
-                  # Focus on camera / cci / camss / flash / actuator sections
-                  if len(txt) > 14000:
-                      idx = max(0, txt.find("cam") - 300)
-                      txt = txt[idx:idx+14000]
-                  out.append(f"**`{p.name}`**\n```dts\n{txt}\n```\n")
-
-          # 2. Dump camss-camx-{sensor,actuator,eeprom,flash,cpas}.c key structures & probe/of_match
-          for fn in [
-              "camss-camx-sensor.c",
-              "camss-camx-actuator.c",
-              "camss-camx-eeprom.c",
-              "camss-camx-flash.c",
-              "camss-camx.c",
-          ]:
-              p = Path("drivers/media/platform/qcom/camss") / fn
+          # 1. Exact &camss, &camcc, &cam_icp, &cci0, &cci1 nodes in OnePlus 7 series DTSIs
+          for fn in ["sm8150-oneplus-7-series.dtsi", "sm8150-oneplus-common.dtsi"]:
+              p = Path("arch/arm64/boot/dts/qcom") / fn
               if p.exists():
-                  txt = p.read_text(errors="ignore")
-                  out.append(f"### 2. `{fn}` ({len(txt.splitlines())} lines)\n```c\n{txt[:9500]}\n```\n")
-                  if len(txt) > 9500:
-                      out.append(f"**`{fn}` (tail)**\n```c\n{txt[-5500:]}\n```\n")
-
-          # 3. Check MCLK / reg / supplies in drivers/media/i2c/{imx586.c,s5k3m5.c}
-          for fn in ["imx586.c", "s5k3m5.c"]:
-              p = Path("drivers/media/i2c") / fn
-              if p.exists():
-                  txt = p.read_text(errors="ignore")
-                  out.append(f"### 3. `drivers/media/i2c/{fn}` (tail / probe & supplies, {len(txt.splitlines())} lines total)\n```c\n{txt[-7500:]}\n```\n")
-
-          # 4. Check 5.4 MI_RAPHAEL_5.4 raphael DTS for any extra hardware not in 4.14 (e.g. focaltech/fts touchscreen, camera pinctrl)
-          ref54_dts = Path("/tmp/ref-5.4/arch/arm64/boot/dts")
-          r54_files = [p for p in sorted(ref54_dts.rglob("*raphael*")) if p.is_file()]
-          out.append("### 4. `5.4 (MI_RAPHAEL_5.4)` `raphael` DTS Files & Unique `compatible` Strings\n```text")
-          for p in r54_files:
-              out.append(str(p.relative_to("/tmp/ref-5.4")))
-          comps54 = set()
-          cam_pinctrl = []
-          for p in r54_files:
-              txt = p.read_text(errors="ignore")
-              for m in re.finditer(r'compatible\s*=\s*([^;]+);', txt):
-                  comps54.add(re.sub(r'\s+', ' ', m.group(1)).strip())
-              if "cam_sensor_mclk0_active" in txt or "cci" in txt and "gpio28" in txt:
-                  lines = txt.splitlines()
+                  lines = p.read_text(errors="ignore").splitlines()
+                  hits = []
                   for i, ln in enumerate(lines):
-                      if "cam_sensor_active_wide" in ln or "cam_actuator_wide_en" in ln:
-                          cam_pinctrl.append("\n".join(lines[max(0, i-15):min(len(lines), i+95)]))
-                          break
-          out.append("\n--- 5.4 compatible strings ---")
-          for c in sorted(comps54):
-              out.append(c)
-          out.append("```\n")
-          if cam_pinctrl:
-              out.append("### 5. `raphael` Camera Pinctrl Definitions (`MCLK0..3`, `CCI`, `RESET`, `VAF`)\n```dts\n" + cam_pinctrl[0] + "\n```\n")
+                      if any(ln.startswith(k) for k in ["&cam", "&cci", "\tcam", "\timx586", "\ts5k3m5"]):
+                          hits.append(f"// --- {fn}:{i+1} ---\n" + "\n".join(lines[i:min(len(lines), i+85)]))
+                  out.append(f"### 1. `{fn}` Camera Nodes ({len(lines)} lines total)\n```dts\n" + "\n\n".join(hits[:10]) + "\n```\n")
+
+          # 2. Top 220 lines of imx586.c, s5k3m5.c, and camx headers
+          for rel in [
+              "drivers/media/i2c/imx586.c",
+              "drivers/media/i2c/s5k3m5.c",
+              "include/media/i2c/imx586.h",
+              "include/media/i2c/s5k3m5.h",
+              "include/media/i2c/guacamole-vcm.h",
+              "drivers/media/platform/qcom/camss/camss-camx-priv.h",
+          ]:
+              p = Path(rel)
+              if p.exists():
+                  lines = p.read_text(errors="ignore").splitlines()
+                  out.append(f"### 2. `{rel}` (lines 1..220 of {len(lines)})\n```c\n" + "\n".join(lines[:220]) + "\n```\n")
+
+          # 3. Check where GUACAMOLE_VCM lives in drivers/media/i2c
+          for p in sorted(Path("drivers/media/i2c").glob("*vcm*")) + sorted(Path("drivers/media/i2c").glob("*dw98*")) + sorted(Path("drivers/media/i2c").glob("*ak73*")):
+              if p.is_file():
+                  lines = p.read_text(errors="ignore").splitlines()
+                  out.append(f"### 3. VCM Driver `{p}` (lines 1..220 of {len(lines)})\n```c\n" + "\n".join(lines[:220]) + "\n```\n")
 
           Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("\n".join(out) + "\n")
           PY
+
+  patch-and-build-evox-cnb73:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout cnb-7.3 Fork
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Auto-Patch camss-camx-flash.c for raphael & Commit Back
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys
+          from pathlib import Path
+
+          p = Path("drivers/media/platform/qcom/camss/camss-camx-flash.c")
+          txt = p.read_text()
+
+          if "raphael_flash_slots" not in txt:
+              old_slots = "static const s8 guacamoleb_flash_slots[CAMX_SENSOR_SLOTS] = { 0, 1, -1, -1 };"
+              new_slots = (
+                  old_slots + "\n"
+                  "static const s8 raphael_flash_slots[CAMX_SENSOR_SLOTS] = { 0, 1, -1, 2 };"
+              )
+              if old_slots not in txt:
+                  sys.exit("ERROR: Could not find guacamoleb_flash_slots anchor in camss-camx-flash.c")
+              txt = txt.replace(old_slots, new_slots, 1)
+
+              old_prep = (
+                  "\tif (!oneplus_sm8150_machine() || !device_property_present(dev, \"leds\"))\n"
+                  "\t\treturn 0;\n"
+                  "\n"
+                  "\tflash = devm_kzalloc(dev, sizeof(*flash), GFP_KERNEL);\n"
+                  "\tif (!flash)\n"
+                  "\t\treturn -ENOMEM;\n"
+                  "\n"
+                  "\tflash->slot_ids = of_machine_is_compatible(\"oneplus,guacamoleb\") ?\n"
+                  "\t\t\t  guacamoleb_flash_slots : rear_flash_slots;"
+              )
+              new_prep = (
+                  "\tbool is_raphael = of_machine_is_compatible(\"xiaomi,raphael\");\n"
+                  "\n"
+                  "\tif ((!oneplus_sm8150_machine() && !is_raphael) ||\n"
+                  "\t    !device_property_present(dev, \"leds\"))\n"
+                  "\t\treturn 0;\n"
+                  "\n"
+                  "\tflash = devm_kzalloc(dev, sizeof(*flash), GFP_KERNEL);\n"
+                  "\tif (!flash)\n"
+                  "\t\treturn -ENOMEM;\n"
+                  "\n"
+                  "\tif (is_raphael)\n"
+                  "\t\tflash->slot_ids = raphael_flash_slots;\n"
+                  "\telse if (of_machine_is_compatible(\"oneplus,guacamoleb\"))\n"
+                  "\t\tflash->slot_ids = guacamoleb_flash_slots;\n"
+                  "\telse\n"
+                  "\t\tflash->slot_ids = rear_flash_slots;"
+              )
+              if old_prep not in txt:
+                  sys.exit("ERROR: Could not find camss_camx_flash_prepare anchor in camss-camx-flash.c")
+              txt = txt.replace(old_prep, new_prep, 1)
+              p.write_text(txt)
+              print("Patched camss-camx-flash.c for xiaomi,raphael successfully.")
+          else:
+              print("camss-camx-flash.c already patched for xiaomi,raphael.")
+          PY
+
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add drivers/media/platform/qcom/camss/camss-camx-flash.c
+            git commit -m "media: qcom: camss-camx-flash: Support xiaomi,raphael rear flash slots [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+      - name: Install Clang, ccache & Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm ccache make bison flex bc libssl-dev \
+            libelf-dev pahole python3 cpio kmod xz-utils zip device-tree-compiler
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-neptune-raphael-${{ github.sha }}
+          restore-keys: |
+            ccache-neptune-raphael-
+
+      - name: Build cnb-7.3 (Part 1 + Part 3A) & Package AnyKernel3
+        run: |
+          set -euo pipefail
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          export CCACHE_MAXSIZE="4G"
+          export CCACHE_COMPILERCHECK=content
+          export CCACHE_COMPRESS=1
+          export CCACHE_BASEDIR="$PWD"
+          export CCACHE_NOHASHDIR=1
+          export CCACHE_SLOPPINESS="file_macro,time_macros,include_file_mtime,include_file_ctime"
+          export KBUILD_BUILD_TIMESTAMP="Thu Jan  1 00:00:00 UTC 1970"
+          export KBUILD_BUILD_USER="evox"
+          export KBUILD_BUILD_HOST="builder"
+          mkdir -p "$CCACHE_DIR"
+          ccache -z
+
+          make ARCH=arm64 LLVM=1 CC="ccache clang" O=out \
+            neptune_defconfig vendor/xiaomi/raphael.config
+          ./scripts/config --file out/.config -d LOCALVERSION_AUTO
+          make ARCH=arm64 LLVM=1 CC="ccache clang" O=out olddefconfig
+
+          make ARCH=arm64 LLVM=1 CC="ccache clang" O=out -j"$(nproc)" \
+            Image.gz dtbs
+
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git /tmp/ak3
+          rm -rf /tmp/ak3/.git /tmp/ak3/modules
+          cat > /tmp/ak3/anykernel.sh << 'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=Evolution-X raphael Linux 7.3
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=raphael
+          device.name2=raphaelin
+          supported.versions=
+          supported.patchlevels=
+          '; }
+          block=/dev/block/bootdevice/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          EOF
+
+          cp out/arch/arm64/boot/Image.gz /tmp/ak3/Image.gz
+          cp out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb /tmp/ak3/dtb
+          (cd /tmp/ak3 && zip -r9 "$OLDPWD/out/EvolutionX-raphael-cnb-7.3-AK3.zip" .)
+
+          {
+            echo "## Evolution-X \`cnb-7.3\` (Part 1 + Part 3A) Build Verification"
+            echo '```text'
+            ccache -s
+            ls -lh out/drivers/misc/xiaomi_simtray.o \
+                   out/drivers/media/platform/qcom/camss/camss-camx-flash.o \
+                   out/EvolutionX-raphael-cnb-7.3-AK3.zip
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Evolution-X 7.3 AnyKernel3 & Images
+        uses: actions/upload-artifact@v7
+        with:
+          name: evox-raphael-cnb-7.3-part3a-${{ github.sha }}
+          path: |
+            out/EvolutionX-raphael-cnb-7.3-AK3.zip
+            out/arch/arm64/boot/Image.gz
+            out/arch/arm64/boot/dts/qcom/*raphael*.dtb*
