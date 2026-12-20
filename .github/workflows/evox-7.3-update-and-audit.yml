@@ -17,82 +17,47 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Ensure Camera DTSI Include in Main DTS
+      - name: Wire VIDEO_RAPHAEL_CAMX_SENSOR Kconfig/Makefile & DTS Include
         run: |
           set -euo pipefail
           python3 - <<'PY'
           from pathlib import Path
+
+          kc = Path("drivers/media/i2c/Kconfig")
+          ktxt = kc.read_text()
+          if "config VIDEO_RAPHAEL_CAMX_SENSOR" not in ktxt:
+              block = (
+                  'config VIDEO_RAPHAEL_CAMX_SENSOR\n'
+                  '\tbool "Xiaomi raphael CamX sequence-driven camera sensors"\n'
+                  '\tdepends on I2C && VIDEO_DEV && VIDEO_QCOM_CAMSS_CAMX\n'
+                  '\tselect V4L2_CCI_I2C\n'
+                  '\tselect VIDEO_V4L2_SUBDEV_API\n'
+                  '\thelp\n'
+                  '\t  Sequence-driven V4L2 subdev for Xiaomi raphael IMX586, S5K3M5, S5K3T2, and S5K3L6.\n'
+              )
+              idx = ktxt.rfind("\nendmenu")
+              ktxt = (ktxt[:idx] + "\n\n" + block + ktxt[idx:]) if idx != -1 else (ktxt + "\n" + block)
+              kc.write_text(ktxt)
+
+          mf = Path("drivers/media/i2c/Makefile")
+          mtxt = mf.read_text()
+          if "raphael-camx-sensor.o" not in mtxt:
+              mf.write_text(mtxt.rstrip() + "\nobj-$(CONFIG_VIDEO_RAPHAEL_CAMX_SENSOR) += raphael-camx-sensor.o\n")
+
           main_dts = Path("arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts")
-          cam_dtsi = Path("arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael-camera.dtsi")
-          if cam_dtsi.exists():
-              mtxt = main_dts.read_text()
-              inc_line = '#include "sm8150-xiaomi-raphael-camera.dtsi"'
-              if inc_line not in mtxt:
-                  main_dts.write_text(mtxt.rstrip() + "\n" + inc_line + "\n")
+          m_dts = main_dts.read_text()
+          inc_line = '#include "sm8150-xiaomi-raphael-camera.dtsi"'
+          if inc_line not in m_dts:
+              main_dts.write_text(m_dts.rstrip() + "\n" + inc_line + "\n")
           PY
+
           if ! git diff --quiet; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
-            git commit -m "arm64: dts: qcom: raphael: Include camera dtsi [skip ci]"
+            git add drivers/media/i2c/Kconfig drivers/media/i2c/Makefile arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dts
+            git commit -m "media: i2c: Wire CONFIG_VIDEO_RAPHAEL_CAMX_SENSOR [skip ci]"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
-
-      - name: Dump Verbatim Camera Slices (Summary + Downloadable File)
-        run: |
-          set -euo pipefail
-          git clone --depth=1 -b cnb \
-            https://github.com/Evolution-X-Devices/kernel_xiaomi_raphael.git /tmp/cnb-4.14
-
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-
-          out = ["## Verbatim Slices Needed for Full-File Camera Replacements\n"]
-
-          pkt = Path("drivers/media/platform/qcom/camss/camss-camx-packet.c")
-          if pkt.exists():
-              plines = pkt.read_text(errors="ignore").splitlines()
-              out.append(f"### 1. Full `camss-camx-packet.c` ({len(plines)} lines)\n```c\n" +
-                         "\n".join(plines) + "\n```\n")
-
-          slices = [
-              ("drivers/media/platform/qcom/camss/camss-camx-flash.c", 325, 625),
-              ("drivers/media/platform/qcom/camss/camss-camx-eeprom.c", 300, 535),
-              ("drivers/media/platform/qcom/camss/camss-camx-actuator.c", 265, 495),
-              ("drivers/media/platform/qcom/camss/camss-camx-priv.h", 220, 630),
-              ("drivers/media/i2c/gc5035.c", 1, 340),
-          ]
-          for rel, st, en in slices:
-              p = Path(rel)
-              if p.exists():
-                  lines = p.read_text(errors="ignore").splitlines()
-                  body = "\n".join(f"{i+1}: {lines[i]}" for i in range(max(0, st-1), min(len(lines), en)))
-                  out.append(f"### 2. `{rel}` (lines {st}..{min(len(lines), en)} of {len(lines)})\n```c\n{body}\n```\n")
-
-          sm_lines = Path("arch/arm64/boot/dts/qcom/sm8150.dtsi").read_text(errors="ignore").splitlines()
-          cci_pins = []
-          for i, ln in enumerate(sm_lines):
-              if "cci0_default:" in ln or "cci1_default:" in ln:
-                  cci_pins.append(f"// sm8150.dtsi:{i+1}\n" + "\n".join(sm_lines[i:min(len(sm_lines), i+28)]))
-          out.append("### 3. `sm8150.dtsi` `cci0_default` & `cci1_default` Pinctrl\n```dts\n" + "\n\n".join(cci_pins) + "\n```\n")
-
-          cam_mem_414 = []
-          for p in Path("/tmp/cnb-4.14/arch/arm64/boot/dts").rglob("*.dts*"):
-              if not p.is_file():
-                  continue
-              if any(k in p.name for k in ["raphael", "msmnile"]):
-                  lines = p.read_text(errors="ignore").splitlines()
-                  for i, ln in enumerate(lines):
-                      if "camera_mem" in ln:
-                          cam_mem_414.append(f"// {p.name}:{i+1}\n" + "\n".join(lines[max(0, i-2):min(len(lines), i+8)]))
-          out.append("### 4. 4.14 `camera_mem` Carveout Check\n```dts\n" + "\n\n".join(cam_mem_414[:5]) + "\n```\n")
-
-          report_txt = "\n".join(out) + "\n"
-          Path("out").mkdir(exist_ok=True)
-          Path("out/part3c-verbatim-slices.txt").write_text(report_txt)
-          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(report_txt)
-          PY
 
       - name: Install Clang, ccache & Build Dependencies
         run: |
@@ -109,7 +74,7 @@ jobs:
           restore-keys: |
             ccache-neptune-raphael-
 
-      - name: Build cnb-7.3 & Package AnyKernel3
+      - name: Build cnb-7.3 & Generate Compact Report (<8 KB)
         run: |
           set -euo pipefail
           export CCACHE_DIR="$HOME/.cache/ccache"
@@ -130,8 +95,18 @@ jobs:
           ./scripts/config --file out/.config -d LOCALVERSION_AUTO
           make ARCH=arm64 LLVM=1 CC="ccache clang" O=out olddefconfig
 
+          grep -q '^CONFIG_VIDEO_RAPHAEL_CAMX_SENSOR=y' out/.config || {
+            echo "ERROR: CONFIG_VIDEO_RAPHAEL_CAMX_SENSOR=y missing from out/.config!" >&2
+            exit 1
+          }
+
           make ARCH=arm64 LLVM=1 CC="ccache clang" O=out -j"$(nproc)" \
             Image.gz dtbs
+
+          test -f out/drivers/media/i2c/raphael-camx-sensor.o || {
+            echo "ERROR: raphael-camx-sensor.o was not built!" >&2
+            exit 1
+          }
 
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git /tmp/ak3
           rm -rf /tmp/ak3/.git /tmp/ak3/modules
@@ -162,21 +137,57 @@ jobs:
           cp out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb /tmp/ak3/dtb
           (cd /tmp/ak3 && zip -r9 "$OLDPWD/out/EvolutionX-raphael-cnb-7.3-AK3.zip" .)
 
-          {
-            echo "## Evolution-X \`cnb-7.3\` Cached Build Summary"
-            echo '```text'
-            ccache -s
-            ls -lh out/EvolutionX-raphael-cnb-7.3-AK3.zip \
-                   out/arch/arm64/boot/dts/qcom/*raphael*
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          import os, subprocess
+          from pathlib import Path
 
-      - name: Upload Audit Report, AnyKernel3 & Images
+          out = ["## Compact Run Report (Part 3D Prep)\n"]
+
+          # 1. Build artifacts & ccache summary
+          cc = subprocess.check_output(["ccache", "-s"], text=True).strip()
+          objs = subprocess.check_output(
+              ["ls", "-lh",
+               "out/drivers/media/i2c/raphael-camx-sensor.o",
+               "out/drivers/media/platform/qcom/camss/camss-camx-packet.o",
+               "out/EvolutionX-raphael-cnb-7.3-AK3.zip"],
+              text=True,
+          ).strip()
+          out.append("### 1. Build Outputs & ccache\n```text\n" + objs + "\n---\n" + cc + "\n```\n")
+
+          # 2. Verify cci1 pinctrl no longer claims gpio33/gpio34 in compiled DTB
+          dtb = subprocess.check_output(
+              ["dtc", "-I", "dtb", "-O", "dts", "out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb"],
+              text=True, stderr=subprocess.DEVNULL,
+          )
+          cci1_hits = []
+          dlines = dtb.splitlines()
+          for i, ln in enumerate(dlines):
+              if "cci1-default-state" in ln or "cci1-i2c1" in ln:
+                  cci1_hits.extend(dlines[i:min(len(dlines), i+16)])
+          out.append("### 2. DTB `cci1` Collision Fix Check\n```dts\n" +
+                     ("\n".join(cci1_hits) or "cci1-i2c1 cleanly deleted") + "\n```\n")
+
+          # 3. Only the 55 missing lines (725..780) of camss-camx-sensor.c + camss Kconfig CAMX_SENSORS check
+          cs_lines = Path("drivers/media/platform/qcom/camss/camss-camx-sensor.c").read_text().splitlines()
+          out.append("### 3. `camss-camx-sensor.c` (lines 725..780 only)\n```c\n" +
+                     "\n".join(f"{i+1}: {cs_lines[i]}" for i in range(724, min(len(cs_lines), 780))) + "\n```\n")
+
+          ck = Path("drivers/media/platform/qcom/camss/Kconfig").read_text()
+          idx = ck.find("CAMX_SENSORS")
+          if idx != -1:
+              out.append("### 4. `camss/Kconfig` `CAMX_SENSORS` Block\n```text\n" + ck[max(0, idx-30):idx+600] + "\n```\n")
+
+          report = "\n".join(out) + "\n"
+          Path("out/compact-report.txt").write_text(report)
+          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(report)
+          PY
+
+      - name: Upload Compact Report, AnyKernel3 & Images
         uses: actions/upload-artifact@v7
         with:
           name: evox-raphael-cnb-7.3-${{ github.sha }}
           path: |
-            out/part3c-verbatim-slices.txt
+            out/compact-report.txt
             out/EvolutionX-raphael-cnb-7.3-AK3.zip
             out/arch/arm64/boot/Image.gz
             out/arch/arm64/boot/dts/qcom/*raphael*.dtb*
