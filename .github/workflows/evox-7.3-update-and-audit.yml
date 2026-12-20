@@ -61,7 +61,7 @@ jobs:
           restore-keys: |
             ccache-neptune-raphael-
 
-      - name: Build cnb-7.3 (Part 3D: 4x Sensors Wired) & Generate Compact Report
+      - name: "Build cnb-7.3 (Part 3D - 4x Sensors Wired) & Generate Compact Report"
         run: |
           set -euo pipefail
           export CCACHE_DIR="$HOME/.cache/ccache"
