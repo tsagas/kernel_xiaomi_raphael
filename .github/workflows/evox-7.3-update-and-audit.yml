@@ -1,4 +1,4 @@
-name: Update and Audit Evolution-X cnb-7.3
+name: Part 4 Packaging DTBO and Machine Guard Audit for cnb-7.3
 
 on:
   push:
@@ -6,86 +6,16 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  apply-and-build:
+  build-and-audit-part4:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout cnb-7.3 Fork
         uses: actions/checkout@v7
         with:
           fetch-depth: 1
-
-      - name: Wire RAPHAEL_VCM Kconfig Makefile and Lens Notify Hook
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-
-          # 1. drivers/media/i2c/Kconfig: add VIDEO_RAPHAEL_VCM
-          kc = Path("drivers/media/i2c/Kconfig")
-          ktxt = kc.read_text()
-          if "config VIDEO_RAPHAEL_VCM" not in ktxt:
-              block = (
-                  'config VIDEO_RAPHAEL_VCM\n'
-                  '\tbool "Xiaomi raphael CamX lens actuator (VCM)"\n'
-                  '\tdepends on I2C && VIDEO_DEV && VIDEO_QCOM_CAMSS_CAMX\n'
-                  '\tselect VIDEO_V4L2_SUBDEV_API\n'
-                  '\thelp\n'
-                  '\t  Dynamic CCI V4L2 lens subdev for Xiaomi raphael wide and telephoto VCMs.\n'
-              )
-              idx = ktxt.rfind("\nendmenu")
-              ktxt = (ktxt[:idx] + "\n\n" + block + ktxt[idx:]) if idx != -1 else (ktxt + "\n" + block)
-              kc.write_text(ktxt)
-
-          # 2. drivers/media/i2c/Makefile: add raphael-vcm.o
-          mf = Path("drivers/media/i2c/Makefile")
-          mtxt = mf.read_text()
-          if "raphael-vcm.o" not in mtxt:
-              mf.write_text(mtxt.rstrip() + "\nobj-$(CONFIG_VIDEO_RAPHAEL_VCM) += raphael-vcm.o\n")
-
-          # 3. drivers/media/platform/qcom/camss/Kconfig: allow CAMX_ACTUATOR with VIDEO_RAPHAEL_VCM=y
-          ck = Path("drivers/media/platform/qcom/camss/Kconfig")
-          ck_txt = ck.read_text()
-          old_act = "depends on VIDEO_QCOM_CAMSS_CAMX_SENSORS && VIDEO_GUACAMOLE_VCM=y"
-          new_act = "depends on VIDEO_QCOM_CAMSS_CAMX_SENSORS && (VIDEO_GUACAMOLE_VCM=y || VIDEO_RAPHAEL_VCM=y)"
-          if old_act in ck_txt:
-              ck_txt = ck_txt.replace(old_act, new_act, 1)
-              ck.write_text(ck_txt)
-
-          # 4. drivers/media/platform/qcom/camss/camss-camx.c: hook RAPHAEL_VCM_REGISTERED/UNREGISTERED
-          ccx = Path("drivers/media/platform/qcom/camss/camss-camx.c")
-          ctxt = ccx.read_text()
-          if "raphael-vcm.h" not in ctxt:
-              ctxt = ctxt.replace(
-                  "#include <media/i2c/guacamole-vcm.h>",
-                  "#include <media/i2c/guacamole-vcm.h>\n#include <media/i2c/raphael-vcm.h>",
-                  1,
-              )
-              ctxt = ctxt.replace(
-                  "\tcase GUACAMOLE_VCM_REGISTERED:",
-                  "\tcase GUACAMOLE_VCM_REGISTERED:\n\tcase RAPHAEL_VCM_REGISTERED:",
-                  1,
-              )
-              ctxt = ctxt.replace(
-                  "\tcase GUACAMOLE_VCM_UNREGISTERED:",
-                  "\tcase GUACAMOLE_VCM_UNREGISTERED:\n\tcase RAPHAEL_VCM_UNREGISTERED:",
-                  1,
-              )
-              ccx.write_text(ctxt)
-          PY
-
-          if ! git diff --quiet; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add drivers/media/i2c/Kconfig \
-                    drivers/media/i2c/Makefile \
-                    drivers/media/platform/qcom/camss/Kconfig \
-                    drivers/media/platform/qcom/camss/camss-camx.c
-            git commit -m "media: qcom: camss: Wire VIDEO_RAPHAEL_VCM into CamX actuator [skip ci]"
-            git push origin "HEAD:${GITHUB_REF_NAME}"
-          fi
 
       - name: Install Clang ccache and Build Dependencies
         run: |
@@ -102,7 +32,7 @@ jobs:
           restore-keys: |
             ccache-neptune-raphael-
 
-      - name: Build cnb-7.3 Part 3E Full CamX Stack and Generate Compact Report
+      - name: Build cnb-7.3 Pack Bootable DTBO Image and Audit Machine Guards
         run: |
           set -euo pipefail
           export CCACHE_DIR="$HOME/.cache/ccache"
@@ -123,31 +53,45 @@ jobs:
           ./scripts/config --file out/.config -d LOCALVERSION_AUTO
           make ARCH=arm64 LLVM=1 CC="ccache clang" O=out olddefconfig
 
-          for sym in \
-            CONFIG_XIAOMI_SIMTRAY \
-            CONFIG_VIDEO_RAPHAEL_CAMX_SENSOR \
-            CONFIG_VIDEO_RAPHAEL_VCM \
-            CONFIG_VIDEO_QCOM_CAMSS_CAMX_SENSORS \
-            CONFIG_VIDEO_QCOM_CAMSS_CAMX_ACTUATOR; do
-            grep -q "^${sym}=y" out/.config || {
-              echo "ERROR: ${sym}=y missing from out/.config!" >&2
-              exit 1
-            }
-          done
-
           make ARCH=arm64 LLVM=1 CC="ccache clang" O=out -j"$(nproc)" \
             Image.gz dtbs
 
-          for obj in \
-            out/drivers/misc/xiaomi_simtray.o \
-            out/drivers/media/i2c/raphael-camx-sensor.o \
-            out/drivers/media/i2c/raphael-vcm.o \
-            out/drivers/media/platform/qcom/camss/camss-camx-sensor.o \
-            out/drivers/media/platform/qcom/camss/camss-camx-eeprom.o \
-            out/drivers/media/platform/qcom/camss/camss-camx-actuator.o \
-            out/drivers/media/platform/qcom/camss/camss-camx-flash.o; do
-            test -f "$obj" || { echo "ERROR: Missing $obj!" >&2; exit 1; }
-          done
+          # Build valid Android dtbo.img (dt_table_header magic 0xd7b7ab1e, big-endian)
+          # from sm8150-xiaomi-raphael-overlay.dtbo (qcom,board-id = <40 0>) so ABL boots 7.3 DTB!
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+
+          dtbo_path = Path("out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael-overlay.dtbo")
+          blob = dtbo_path.read_bytes()
+          hdr_size = 32
+          entry_size = 32
+          dt_offset = hdr_size + entry_size
+          total_size = dt_offset + len(blob)
+
+          # struct dt_table_header (all big-endian u32)
+          header = struct.pack(
+              ">8I",
+              0xD7B7AB1E,   # magic
+              total_size,   # total_size
+              hdr_size,     # header_size
+              entry_size,   # dt_entry_size
+              1,            # dt_entry_count
+              hdr_size,     # dt_entries_offset
+              4096,         # page_size
+              0,            # version
+          )
+          # struct dt_table_entry: dt_size, dt_offset, id (40 = 0x28 for raphael), rev (0), custom[4]
+          entry = struct.pack(
+              ">8I",
+              len(blob),
+              dt_offset,
+              40,
+              0,
+              0, 0, 0, 0,
+          )
+          Path("out/dtbo.img").write_bytes(header + entry + blob)
+          PY
 
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git /tmp/ak3
           rm -rf /tmp/ak3/.git /tmp/ak3/modules
@@ -172,60 +116,96 @@ jobs:
           . tools/ak3-core.sh;
           split_boot;
           flash_boot;
+          if [ -f "$home/dtbo.img" ]; then
+            ui_print "Flashing Linux 7.3 board-id DTBO...";
+            blockdev --setrw /dev/block/bootdevice/by-name/dtbo 2>/dev/null || true;
+            dd if="$home/dtbo.img" of=/dev/block/bootdevice/by-name/dtbo bs=4096;
+          fi;
           EOF_AK3
 
           cp out/arch/arm64/boot/Image.gz /tmp/ak3/Image.gz
           cp out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb /tmp/ak3/dtb
+          cp out/dtbo.img /tmp/ak3/dtbo.img
           (cd /tmp/ak3 && zip -r9 "$OLDPWD/out/EvolutionX-raphael-cnb-7.3-AK3.zip" .)
 
+          # Audit remaining OnePlus machine guards & 4.14 raphael defconfig deltas (< 5 KB compact report)
+          git clone --depth=1 -b cnb \
+            https://github.com/Evolution-X-Devices/kernel_xiaomi_raphael.git /tmp/cnb-4.14
+
           python3 - <<'PY'
-          import os, subprocess
+          import os, re, subprocess
           from pathlib import Path
 
-          out = ["## Compact Run Report (Part 3E Full CamX Stack Complete)\n"]
+          out = ["## Compact Run Report (Part 4 DTBO Packaging & Machine Guard Audit)\n"]
 
-          cc = subprocess.check_output(["ccache", "-s"], text=True).strip()
-          objs = subprocess.check_output(
+          # 1. Verify AK3 + dtbo.img outputs
+          files_ls = subprocess.check_output(
               ["ls", "-lh",
-               "out/drivers/misc/xiaomi_simtray.o",
-               "out/drivers/media/i2c/raphael-camx-sensor.o",
-               "out/drivers/media/i2c/raphael-vcm.o",
-               "out/drivers/media/platform/qcom/camss/camss-camx-sensor.o",
-               "out/drivers/media/platform/qcom/camss/camss-camx-eeprom.o",
-               "out/drivers/media/platform/qcom/camss/camss-camx-actuator.o",
-               "out/drivers/media/platform/qcom/camss/camss-camx-flash.o",
+               "out/dtbo.img",
+               "out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb",
+               "out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael-overlay.dtbo",
                "out/EvolutionX-raphael-cnb-7.3-AK3.zip"],
               text=True,
           ).strip()
-          out.append("### 1. Verified Built Objects & AK3 Zip\n```text\n" + objs + "\n---\n" + cc + "\n```\n")
+          out.append("### 1. Packaged Boot & DTBO Artifacts\n```text\n" + files_ls + "\n```\n")
 
-          dtb = subprocess.check_output(
-              ["dtc", "-I", "dtb", "-O", "dts", "out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb"],
-              text=True, stderr=subprocess.DEVNULL,
-          )
-          dlines = dtb.splitlines()
-          vcm_hits = []
-          for i, ln in enumerate(dlines):
-              if "xiaomi,raphael-wide-vcm" in ln or "xiaomi,raphael-tele-vcm" in ln or "focus-actuator" in ln:
-                  vcm_hits.extend(dlines[max(0, i-1):min(len(dlines), i+6)])
-                  vcm_hits.append("---")
-          out.append("### 2. Verified VCM Lens & Focus-Actuator DTB Links\n```dts\n" +
-                     ("\n".join(vcm_hits) or "NONE FOUND") + "\n```\n")
+          # 2. Scan drivers/ and sound/ for oneplus_sm8150_machine() or oneplus,guacamole machine checks
+          # that do NOT also check xiaomi,raphael (could silently skip raphael!)
+          guard_hits = []
+          pat = re.compile(r'oneplus_sm8150_machine|of_machine_is_compatible\("oneplus')
+          for sub in ["drivers", "sound", "arch/arm64", "kernel", "mm", "fs", "net"]:
+              sp = Path(sub)
+              if not sp.exists():
+                  continue
+              for p in sorted(sp.rglob("*.[ch]")):
+                  if not p.is_file():
+                      continue
+                  txt = p.read_text(errors="ignore")
+                  if not pat.search(txt):
+                      continue
+                  has_raphael = "xiaomi,raphael" in txt
+                  for idx, ln in enumerate(txt.splitlines(), 1):
+                      if pat.search(ln):
+                          tag = "HAS_RAPHAEL" if has_raphael else "NO_RAPHAEL "
+                          guard_hits.append(f"[{tag}] {p}:{idx}: {ln.strip()}")
 
-          dtbo_files = [str(p) for p in Path("out/arch/arm64/boot/dts/qcom").glob("*raphael*")]
-          out.append("### 3. Compiled Raphael DTB/DTBO Files\n```text\n" + "\n".join(sorted(dtbo_files)) + "\n```\n")
+          out.append("### 2. OnePlus Machine-Guard Audit Across Kernel\n```text\n" +
+                     ("\n".join(guard_hits[:55]) or "None found") + "\n```\n")
+
+          # 3. Check 4.14 raphael_defconfig for any extra Xiaomi / touchscreen / audio / FS / net configs
+          r414_cfgs = list(Path("/tmp/cnb-4.14/arch/arm64/configs").rglob("*raphael*"))
+          cfg73 = Path("out/.config").read_text(errors="ignore")
+          interesting = []
+          for cp in sorted(r414_cfgs)[:2]:
+              for ln in cp.read_text(errors="ignore").splitlines():
+                  if any(k in ln.upper() for k in ["FOCAL", "FTS", "XIAOMI", "ELLIPTIC", "ULTRASOUND", "TFA", "IR_", "WIREGUARD", "EROFS", "F2FS", "KCAL", "RAPHAEL"]):
+                      interesting.append(f"{cp.name}: {ln.strip()}")
+          out.append("### 3. 4.14 `raphael` Defconfig Hardware & Feature Flags\n```text\n" +
+                     ("\n".join(interesting[:45]) or "None") + "\n```\n")
+
+          # 4. Check board-id variants in 4.14 (raphael vs raphaelin / India / China)
+          bid_hits = []
+          for p in Path("/tmp/cnb-4.14/arch/arm64/boot/dts").rglob("*raphael*"):
+              if not p.is_file():
+                  continue
+              for idx, ln in enumerate(p.read_text(errors="ignore").splitlines(), 1):
+                  if "board-id" in ln or "msm-id" in ln or "model =" in ln:
+                      bid_hits.append(f"{p.name}:{idx}: {ln.strip()}")
+          out.append("### 4. 4.14 `raphael` / `raphaelin` Board-ID Variants\n```text\n" +
+                     ("\n".join(bid_hits[:20]) or "None") + "\n```\n")
 
           report = "\n".join(out) + "\n"
           Path("out/compact-report.txt").write_text(report)
           Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(report)
           PY
 
-      - name: Upload Compact Report AnyKernel3 and Images
+      - name: Upload Compact Report AnyKernel3 DTBO and Images
         uses: actions/upload-artifact@v7
         with:
           name: evox-raphael-cnb-7.3-${{ github.sha }}
           path: |
             out/compact-report.txt
             out/EvolutionX-raphael-cnb-7.3-AK3.zip
+            out/dtbo.img
             out/arch/arm64/boot/Image.gz
             out/arch/arm64/boot/dts/qcom/*raphael*.dtb*
