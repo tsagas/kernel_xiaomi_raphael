@@ -1,0 +1,204 @@
+name: Build Evolution-X cnb-7.3 Read-Only Frozen Tree
+
+on:
+  push:
+    branches: [ "cnb-7.3*" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-raphael-cnb73:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout cnb-7.3 Fork
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Install Clang ccache and Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm ccache make bison flex bc libssl-dev \
+            libelf-dev pahole python3 cpio kmod xz-utils zip device-tree-compiler
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-neptune-raphael-${{ github.sha }}
+          restore-keys: |
+            ccache-neptune-raphael-
+
+      - name: Build Frozen cnb-7.3 Kernel DTBO and AnyKernel3 Package
+        run: |
+          set -euo pipefail
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          export CCACHE_MAXSIZE="4G"
+          export CCACHE_COMPILERCHECK=content
+          export CCACHE_COMPRESS=1
+          export CCACHE_BASEDIR="$PWD"
+          export CCACHE_NOHASHDIR=1
+          export CCACHE_SLOPPINESS="file_macro,time_macros,include_file_mtime,include_file_ctime"
+          export KBUILD_BUILD_TIMESTAMP="Thu Jan  1 00:00:00 UTC 1970"
+          export KBUILD_BUILD_USER="evox"
+          export KBUILD_BUILD_HOST="builder"
+          mkdir -p "$CCACHE_DIR"
+          ccache -z
+
+          make ARCH=arm64 LLVM=1 CC="ccache clang" O=out \
+            neptune_defconfig vendor/xiaomi/raphael.config
+          ./scripts/config --file out/.config -d LOCALVERSION_AUTO
+          make ARCH=arm64 LLVM=1 CC="ccache clang" O=out olddefconfig
+
+          for sym in CONFIG_EROFS_FS CONFIG_F2FS_FS CONFIG_PSTORE_RAM CONFIG_VIDEO_RAPHAEL_CAMX_SENSOR CONFIG_VIDEO_RAPHAEL_VCM CONFIG_XIAOMI_SIMTRAY; do
+            grep -q "^${sym}=y" out/.config || {
+              echo "ERROR: ${sym}=y missing from out/.config!" >&2
+              exit 1
+            }
+          done
+
+          make ARCH=arm64 LLVM=1 CC="ccache clang" O=out -j"$(nproc)" \
+            Image.gz dtbs
+
+          # Pack valid Qualcomm dtbo.img (id=0, rev=0, custom=0 matching AOSP mkdtboimg.py)
+          # so ABL reads qcom,msm-id / qcom,board-id directly from sm8150-xiaomi-raphael-overlay.dtbo
+          python3 - <<'PY'
+          import struct
+          from pathlib import Path
+
+          dtbo_path = Path("out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael-overlay.dtbo")
+          blob = dtbo_path.read_bytes()
+          hdr_size = 32
+          entry_size = 32
+          dt_offset = hdr_size + entry_size
+          total_size = dt_offset + len(blob)
+
+          header = struct.pack(
+              ">8I",
+              0xD7B7AB1E,
+              total_size,
+              hdr_size,
+              entry_size,
+              1,
+              hdr_size,
+              4096,
+              0,
+          )
+          entry = struct.pack(
+              ">8I",
+              len(blob),
+              dt_offset,
+              0,
+              0,
+              0, 0, 0, 0,
+          )
+          Path("out/dtbo.img").write_bytes(header + entry + blob)
+          PY
+
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git /tmp/ak3
+          rm -rf /tmp/ak3/.git /tmp/ak3/modules
+          cat << 'EOF_AK3' > /tmp/ak3/anykernel.sh
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=Evolution-X raphael Linux 7.3
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=raphael
+          device.name2=raphaelin
+          supported.versions=
+          supported.patchlevels=
+          '; }
+          block=/dev/block/bootdevice/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          patch_vbmeta_flag=auto;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          if [ -f "$home/dtbo.img" ]; then
+            ui_print "Flashing Linux 7.3 board-id DTBO...";
+            blockdev --setrw /dev/block/bootdevice/by-name/dtbo 2>/dev/null || true;
+            dd if="$home/dtbo.img" of=/dev/block/bootdevice/by-name/dtbo bs=4096;
+          fi;
+          EOF_AK3
+
+          cp out/arch/arm64/boot/Image.gz /tmp/ak3/Image.gz
+          cp out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb /tmp/ak3/dtb
+          cp out/dtbo.img /tmp/ak3/dtbo.img
+          (cd /tmp/ak3 && zip -r9 "$OLDPWD/out/EvolutionX-raphael-cnb-7.3-AK3.zip" .)
+
+          # Generate read-only verification report (< 6.5 KB)
+          python3 - <<'PY'
+          import os, subprocess
+          from pathlib import Path
+
+          out = ["## Frozen Read-Only Build Report (Part 7 Revised)\n"]
+
+          ls_out = subprocess.check_output(
+              ["ls", "-lh",
+               "out/arch/arm64/boot/Image.gz",
+               "out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb",
+               "out/dtbo.img",
+               "out/EvolutionX-raphael-cnb-7.3-AK3.zip"],
+              text=True,
+          ).strip()
+          out.append("### 1. Built Flashable Artifacts\n```text\n" + ls_out + "\n```\n")
+
+          ov = Path("arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael-overlay.dtso")
+          if ov.exists():
+              out.append("### 2. `sm8150-xiaomi-raphael-overlay.dtso`\n```dts\n" + ov.read_text().strip() + "\n```\n")
+
+          dtb = subprocess.check_output(
+              ["dtc", "-I", "dtb", "-O", "dts", "out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb"],
+              text=True, stderr=subprocess.DEVNULL,
+          )
+          dlines = dtb.splitlines()
+          ram_snip = []
+          for i, ln in enumerate(dlines):
+              if "ramoops@" in ln or "android {" in ln:
+                  ram_snip.extend(dlines[i:min(len(dlines), i+16)])
+                  ram_snip.append("---")
+          out.append("### 3. Verified DTB `ramoops@b0000000` & `firmware/android`\n```dts\n" +
+                     "\n".join(ram_snip[:42]) + "\n```\n")
+
+          # Read-only check of how cnb-7.3 currently handles skip_initramfs in init/initramfs.c
+          ir_lines = Path("init/initramfs.c").read_text(errors="ignore").splitlines()
+          ir_hits = []
+          for i, ln in enumerate(ir_lines):
+              if "skip_initramfs" in ln:
+                  ir_hits.extend(f"{j+1}: {ir_lines[j]}" for j in range(max(0, i-4), min(len(ir_lines), i+10)))
+                  ir_hits.append("---")
+          out.append("### 4. Read-Only `init/initramfs.c` `skip_initramfs` Check\n```c\n" +
+                     ("\n".join(ir_hits[:28]) or "Not found") + "\n```\n")
+
+          cfg_syms = [
+              ln for ln in Path("out/.config").read_text().splitlines()
+              if any(ln.startswith(k) for k in [
+                  "CONFIG_EROFS_FS", "CONFIG_F2FS_FS=", "CONFIG_FS_ENCRYPTION=",
+                  "CONFIG_FS_VERITY=", "CONFIG_DM_VERITY=", "CONFIG_PSTORE"
+              ])
+          ]
+          out.append("### 5. Verified ROM Filesystem & Pstore Configs\n```text\n" +
+                     "\n".join(cfg_syms) + "\n```\n")
+
+          report = "\n".join(out)[:7000] + "\n"
+          Path("out/compact-report.txt").write_text(report)
+          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(report)
+          PY
+
+      - name: Upload Build Report AnyKernel3 DTBO and Images
+        uses: actions/upload-artifact@v7
+        with:
+          name: evox-raphael-cnb-7.3-${{ github.sha }}
+          path: |
+            out/compact-report.txt
+            out/EvolutionX-raphael-cnb-7.3-AK3.zip
+            out/dtbo.img
+            out/arch/arm64/boot/Image.gz
+            out/arch/arm64/boot/dts/qcom/*raphael*.dtb*
