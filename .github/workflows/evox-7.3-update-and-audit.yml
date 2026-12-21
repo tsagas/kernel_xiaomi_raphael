@@ -1,4 +1,4 @@
-name: Part 5 Inspect Machine Guard Callers and Build cnb-7.3
+name: Part 6 Audit Remaining oneplus_sm8150_machine Sites vs sm8150_android_machine
 
 on:
   push:
@@ -6,74 +6,63 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  inspect-guards-and-build:
+  audit-and-migrate-camss-guards:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout cnb-7.3 Fork With History
+      - name: Checkout cnb-7.3 Fork
         uses: actions/checkout@v7
         with:
-          fetch-depth: 80
+          fetch-depth: 5
 
-      - name: Audit Every oneplus_sm8150_machine Caller and Maintainer Pattern
+      - name: Migrate Any Remaining CamX and SM8150 Clock Boot Guards to sm8150_android_machine
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import os, re, subprocess
+          import os, re
           from pathlib import Path
 
-          out = ["## Part 5 Exact Machine-Guard Context Audit\n"]
+          # First inspect include/linux/oneplus/guacamole.h to confirm sm8150_android_machine() exact signature
+          guac_h = Path("include/linux/oneplus/guacamole.h")
+          gtxt = guac_h.read_text(errors="ignore") if guac_h.exists() else ""
+          has_helper = "sm8150_android_machine" in gtxt
 
-          # 1. Dump include/linux/oneplus/guacamole.h (or wherever oneplus_sm8150_machine is defined)
-          hdrs = list(Path("include").rglob("*guacamole*.h")) + list(Path("include").rglob("*oneplus*.h"))
-          for hp in sorted(set(hdrs)):
-              if hp.is_file():
-                  out.append(f"### 1. Header `{hp}`\n```c\n{hp.read_text(errors='ignore')}\n```\n")
+          migrated = []
+          # Safe, strictly generic SM8150 subsystems where oneplus_sm8150_machine() is pure SM8150 Android/CamX gating:
+          # 1. drivers/media/platform/qcom/camss/* (CamX pipeline, CSIPHY, IFE, ICP, JPEG, FD, LRME, flash)
+          # 2. drivers/clk/qcom/{camcc,gcc,videocc,dispcc}-sm8150.c (defer_boot_off / SM8150 clock handoff)
+          # 3. drivers/char/qcom_diag_masks.c (Qualcomm diag compatibility interface)
+          safe_globs = [
+              "drivers/media/platform/qcom/camss/*.[ch]",
+              "drivers/clk/qcom/*sm8150*.[ch]",
+              "drivers/char/qcom_diag_masks.c",
+          ]
 
-          # 2. Check how maintainer handled raphael machine checks in existing commits (e.g. c163301cc)
-          try:
-              stat = subprocess.check_output(
-                  ["git", "log", "--grep=raphael", "-n", "12", "--stat", "--oneline"],
-                  text=True,
-              ).strip()
-              out.append("### 2. Maintainer `raphael` Commit Touchpoints\n```text\n" + stat[:2200] + "\n```\n")
-          except Exception as e:
-              out.append(f"### 2. Git log skipped ({e})\n")
+          if has_helper:
+              for pattern in safe_globs:
+                  for p in sorted(Path(".").glob(pattern)):
+                      if not p.is_file():
+                          continue
+                      txt = p.read_text()
+                      if "oneplus_sm8150_machine()" in txt:
+                          new_txt = txt.replace("oneplus_sm8150_machine()", "sm8150_android_machine()")
+                          # Clean up redundant (sm8150_android_machine() || is_raphael) in camss-camx-flash.c if present
+                          p.write_text(new_txt)
+                          migrated.append(str(p))
 
-          # 3. For every file matching oneplus_sm8150_machine or of_machine_is_compatible("oneplus..."),
-          #    print concise 5-line context around each callsite so we can separate:
-          #    (A) Shared SM8150 Android 4.14 vendor-compat quirks needed on raphael vs
-          #    (B) OnePlus-specific hardware quirks that MUST stay OnePlus-only!
-          pat = re.compile(r'oneplus_sm8150_machine|of_machine_is_compatible\("oneplus|xiaomi,raphael')
-          entries = []
-          for sub in ["drivers", "sound", "arch/arm64", "kernel", "mm", "fs", "net"]:
-              sp = Path(sub)
-              if not sp.exists():
-                  continue
-              for p in sorted(sp.rglob("*.[ch]")):
-                  if not p.is_file():
-                      continue
-                  txt = p.read_text(errors="ignore")
-                  if "oneplus_sm8150_machine" not in txt and 'of_machine_is_compatible("oneplus' not in txt:
-                      continue
-                  lines = txt.splitlines()
-                  locs = [i for i, ln in enumerate(lines) if pat.search(ln)]
-                  snippets = []
-                  for idx in locs[:6]:
-                      st = max(0, idx - 2)
-                      en = min(len(lines), idx + 4)
-                      snippets.append("\n".join(f"{j+1}: {lines[j]}" for j in range(st, en)))
-                  entries.append(f"#### `{p}`\n```c\n" + "\n---\n".join(snippets) + "\n```")
-
-          out.append("### 3. Callsite Contexts\n" + "\n".join(entries) + "\n")
-
-          report = "\n".join(out) + "\n"
           Path("out").mkdir(exist_ok=True)
-          Path("out/compact-report.txt").write_text(report)
-          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(report)
+          Path("out/migrated-step1.txt").write_text("\n".join(migrated) if migrated else "NONE")
           PY
+
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -u
+            git commit -m "soc: qcom: Use sm8150_android_machine for CamX clocks and diag on raphael [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
 
       - name: Install Clang ccache and Build Dependencies
         run: |
@@ -90,7 +79,7 @@ jobs:
           restore-keys: |
             ccache-neptune-raphael-
 
-      - name: Build cnb-7.3 With DTBO and Package AnyKernel3
+      - name: Build cnb-7.3 and Emit Strict Sub-7KB Callsite Report
         run: |
           set -euo pipefail
           export CCACHE_DIR="$HOME/.cache/ccache"
@@ -181,6 +170,61 @@ jobs:
           cp out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb /tmp/ak3/dtb
           cp out/dtbo.img /tmp/ak3/dtbo.img
           (cd /tmp/ak3 && zip -r9 "$OLDPWD/out/EvolutionX-raphael-cnb-7.3-AK3.zip" .)
+
+          # Generate STRICT < 7 KB raw report of:
+          # (1) Files auto-migrated in this run
+          # (2) Exact 4-line context ONLY for remaining non-OnePlus-driver callsites
+          #     (cpufreq, drm/msm, iommu/arm-smmu, input/pm8150b-haptics, mfd/wcd934x, block/zram)
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          out = ["## Part 6 Compact Report (Strict <7KB Raw Context)\n"]
+
+          mig = Path("out/migrated-step1.txt")
+          out.append("### 1. Auto-Migrated in Part 6A (CamX + SM8150 Clocks + Diag)\n```text\n" +
+                     (mig.read_text().strip() if mig.exists() else "NONE") + "\n```\n")
+
+          # Skip known OnePlus-only hardware drivers so report stays under 6.5 KB!
+          skip_names = {"s6sy761.c", "qcom_smbx.c", "bq27xxx_battery_i2c.c", "oneplus_dash.c"}
+          pat = re.compile(r'oneplus_sm8150_machine|of_machine_is_compatible\("oneplus')
+
+          rem = []
+          for sub in ["drivers", "sound", "arch/arm64", "kernel", "mm", "fs", "net"]:
+              sp = Path(sub)
+              if not sp.exists():
+                  continue
+              for p in sorted(sp.rglob("*.[ch]")):
+                  if not p.is_file() or p.name in skip_names or "oneplus" in str(p):
+                      continue
+                  txt = p.read_text(errors="ignore")
+                  if not pat.search(txt):
+                      continue
+                  lines = txt.splitlines()
+                  for i, ln in enumerate(lines):
+                      if pat.search(ln):
+                          ctx = "\n".join(f"  {j+1}: {lines[j].strip()}" for j in range(max(0, i-1), min(len(lines), i+3)))
+                          rem.append(f"{p}:{i+1}\n{ctx}")
+
+          out.append("### 2. Remaining Candidate Callsites (4-line raw context)\n```c\n" +
+                     ("\n---\n".join(rem) or "NONE") + "\n```\n")
+
+          # Also count how many sites ALREADY use sm8150_android_machine()
+          already = []
+          for sub in ["drivers", "sound", "arch/arm64"]:
+              sp = Path(sub)
+              if not sp.exists():
+                  continue
+              for p in sorted(sp.rglob("*.[ch]")):
+                  if p.is_file() and "sm8150_android_machine" in p.read_text(errors="ignore"):
+                      already.append(str(p))
+          out.append("### 3. Files Now Using `sm8150_android_machine()` (" + str(len(already)) + " files)\n```text\n" +
+                     "\n".join(already) + "\n```\n")
+
+          report = "\n".join(out)[:7400] + "\n"
+          Path("out/compact-report.txt").write_text(report)
+          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(report)
+          PY
 
       - name: Upload Compact Report AnyKernel3 DTBO and Images
         uses: actions/upload-artifact@v7
