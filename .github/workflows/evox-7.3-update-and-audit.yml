@@ -1,4 +1,4 @@
-name: Part 4 Packaging DTBO and Machine Guard Audit for cnb-7.3
+name: Part 5 Inspect Machine Guard Callers and Build cnb-7.3
 
 on:
   push:
@@ -9,13 +9,71 @@ permissions:
   contents: read
 
 jobs:
-  build-and-audit-part4:
+  inspect-guards-and-build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout cnb-7.3 Fork
+      - name: Checkout cnb-7.3 Fork With History
         uses: actions/checkout@v7
         with:
-          fetch-depth: 1
+          fetch-depth: 80
+
+      - name: Audit Every oneplus_sm8150_machine Caller and Maintainer Pattern
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess
+          from pathlib import Path
+
+          out = ["## Part 5 Exact Machine-Guard Context Audit\n"]
+
+          # 1. Dump include/linux/oneplus/guacamole.h (or wherever oneplus_sm8150_machine is defined)
+          hdrs = list(Path("include").rglob("*guacamole*.h")) + list(Path("include").rglob("*oneplus*.h"))
+          for hp in sorted(set(hdrs)):
+              if hp.is_file():
+                  out.append(f"### 1. Header `{hp}`\n```c\n{hp.read_text(errors='ignore')}\n```\n")
+
+          # 2. Check how maintainer handled raphael machine checks in existing commits (e.g. c163301cc)
+          try:
+              stat = subprocess.check_output(
+                  ["git", "log", "--grep=raphael", "-n", "12", "--stat", "--oneline"],
+                  text=True,
+              ).strip()
+              out.append("### 2. Maintainer `raphael` Commit Touchpoints\n```text\n" + stat[:2200] + "\n```\n")
+          except Exception as e:
+              out.append(f"### 2. Git log skipped ({e})\n")
+
+          # 3. For every file matching oneplus_sm8150_machine or of_machine_is_compatible("oneplus..."),
+          #    print concise 5-line context around each callsite so we can separate:
+          #    (A) Shared SM8150 Android 4.14 vendor-compat quirks needed on raphael vs
+          #    (B) OnePlus-specific hardware quirks that MUST stay OnePlus-only!
+          pat = re.compile(r'oneplus_sm8150_machine|of_machine_is_compatible\("oneplus|xiaomi,raphael')
+          entries = []
+          for sub in ["drivers", "sound", "arch/arm64", "kernel", "mm", "fs", "net"]:
+              sp = Path(sub)
+              if not sp.exists():
+                  continue
+              for p in sorted(sp.rglob("*.[ch]")):
+                  if not p.is_file():
+                      continue
+                  txt = p.read_text(errors="ignore")
+                  if "oneplus_sm8150_machine" not in txt and 'of_machine_is_compatible("oneplus' not in txt:
+                      continue
+                  lines = txt.splitlines()
+                  locs = [i for i, ln in enumerate(lines) if pat.search(ln)]
+                  snippets = []
+                  for idx in locs[:6]:
+                      st = max(0, idx - 2)
+                      en = min(len(lines), idx + 4)
+                      snippets.append("\n".join(f"{j+1}: {lines[j]}" for j in range(st, en)))
+                  entries.append(f"#### `{p}`\n```c\n" + "\n---\n".join(snippets) + "\n```")
+
+          out.append("### 3. Callsite Contexts\n" + "\n".join(entries) + "\n")
+
+          report = "\n".join(out) + "\n"
+          Path("out").mkdir(exist_ok=True)
+          Path("out/compact-report.txt").write_text(report)
+          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(report)
+          PY
 
       - name: Install Clang ccache and Build Dependencies
         run: |
@@ -32,7 +90,7 @@ jobs:
           restore-keys: |
             ccache-neptune-raphael-
 
-      - name: Build cnb-7.3 Pack Bootable DTBO Image and Audit Machine Guards
+      - name: Build cnb-7.3 With DTBO and Package AnyKernel3
         run: |
           set -euo pipefail
           export CCACHE_DIR="$HOME/.cache/ccache"
@@ -56,8 +114,6 @@ jobs:
           make ARCH=arm64 LLVM=1 CC="ccache clang" O=out -j"$(nproc)" \
             Image.gz dtbs
 
-          # Build valid Android dtbo.img (dt_table_header magic 0xd7b7ab1e, big-endian)
-          # from sm8150-xiaomi-raphael-overlay.dtbo (qcom,board-id = <40 0>) so ABL boots 7.3 DTB!
           python3 - <<'PY'
           import struct
           from pathlib import Path
@@ -69,19 +125,17 @@ jobs:
           dt_offset = hdr_size + entry_size
           total_size = dt_offset + len(blob)
 
-          # struct dt_table_header (all big-endian u32)
           header = struct.pack(
               ">8I",
-              0xD7B7AB1E,   # magic
-              total_size,   # total_size
-              hdr_size,     # header_size
-              entry_size,   # dt_entry_size
-              1,            # dt_entry_count
-              hdr_size,     # dt_entries_offset
-              4096,         # page_size
-              0,            # version
+              0xD7B7AB1E,
+              total_size,
+              hdr_size,
+              entry_size,
+              1,
+              hdr_size,
+              4096,
+              0,
           )
-          # struct dt_table_entry: dt_size, dt_offset, id (40 = 0x28 for raphael), rev (0), custom[4]
           entry = struct.pack(
               ">8I",
               len(blob),
@@ -127,77 +181,6 @@ jobs:
           cp out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb /tmp/ak3/dtb
           cp out/dtbo.img /tmp/ak3/dtbo.img
           (cd /tmp/ak3 && zip -r9 "$OLDPWD/out/EvolutionX-raphael-cnb-7.3-AK3.zip" .)
-
-          # Audit remaining OnePlus machine guards & 4.14 raphael defconfig deltas (< 5 KB compact report)
-          git clone --depth=1 -b cnb \
-            https://github.com/Evolution-X-Devices/kernel_xiaomi_raphael.git /tmp/cnb-4.14
-
-          python3 - <<'PY'
-          import os, re, subprocess
-          from pathlib import Path
-
-          out = ["## Compact Run Report (Part 4 DTBO Packaging & Machine Guard Audit)\n"]
-
-          # 1. Verify AK3 + dtbo.img outputs
-          files_ls = subprocess.check_output(
-              ["ls", "-lh",
-               "out/dtbo.img",
-               "out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael.dtb",
-               "out/arch/arm64/boot/dts/qcom/sm8150-xiaomi-raphael-overlay.dtbo",
-               "out/EvolutionX-raphael-cnb-7.3-AK3.zip"],
-              text=True,
-          ).strip()
-          out.append("### 1. Packaged Boot & DTBO Artifacts\n```text\n" + files_ls + "\n```\n")
-
-          # 2. Scan drivers/ and sound/ for oneplus_sm8150_machine() or oneplus,guacamole machine checks
-          # that do NOT also check xiaomi,raphael (could silently skip raphael!)
-          guard_hits = []
-          pat = re.compile(r'oneplus_sm8150_machine|of_machine_is_compatible\("oneplus')
-          for sub in ["drivers", "sound", "arch/arm64", "kernel", "mm", "fs", "net"]:
-              sp = Path(sub)
-              if not sp.exists():
-                  continue
-              for p in sorted(sp.rglob("*.[ch]")):
-                  if not p.is_file():
-                      continue
-                  txt = p.read_text(errors="ignore")
-                  if not pat.search(txt):
-                      continue
-                  has_raphael = "xiaomi,raphael" in txt
-                  for idx, ln in enumerate(txt.splitlines(), 1):
-                      if pat.search(ln):
-                          tag = "HAS_RAPHAEL" if has_raphael else "NO_RAPHAEL "
-                          guard_hits.append(f"[{tag}] {p}:{idx}: {ln.strip()}")
-
-          out.append("### 2. OnePlus Machine-Guard Audit Across Kernel\n```text\n" +
-                     ("\n".join(guard_hits[:55]) or "None found") + "\n```\n")
-
-          # 3. Check 4.14 raphael_defconfig for any extra Xiaomi / touchscreen / audio / FS / net configs
-          r414_cfgs = list(Path("/tmp/cnb-4.14/arch/arm64/configs").rglob("*raphael*"))
-          cfg73 = Path("out/.config").read_text(errors="ignore")
-          interesting = []
-          for cp in sorted(r414_cfgs)[:2]:
-              for ln in cp.read_text(errors="ignore").splitlines():
-                  if any(k in ln.upper() for k in ["FOCAL", "FTS", "XIAOMI", "ELLIPTIC", "ULTRASOUND", "TFA", "IR_", "WIREGUARD", "EROFS", "F2FS", "KCAL", "RAPHAEL"]):
-                      interesting.append(f"{cp.name}: {ln.strip()}")
-          out.append("### 3. 4.14 `raphael` Defconfig Hardware & Feature Flags\n```text\n" +
-                     ("\n".join(interesting[:45]) or "None") + "\n```\n")
-
-          # 4. Check board-id variants in 4.14 (raphael vs raphaelin / India / China)
-          bid_hits = []
-          for p in Path("/tmp/cnb-4.14/arch/arm64/boot/dts").rglob("*raphael*"):
-              if not p.is_file():
-                  continue
-              for idx, ln in enumerate(p.read_text(errors="ignore").splitlines(), 1):
-                  if "board-id" in ln or "msm-id" in ln or "model =" in ln:
-                      bid_hits.append(f"{p.name}:{idx}: {ln.strip()}")
-          out.append("### 4. 4.14 `raphael` / `raphaelin` Board-ID Variants\n```text\n" +
-                     ("\n".join(bid_hits[:20]) or "None") + "\n```\n")
-
-          report = "\n".join(out) + "\n"
-          Path("out/compact-report.txt").write_text(report)
-          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(report)
-          PY
 
       - name: Upload Compact Report AnyKernel3 DTBO and Images
         uses: actions/upload-artifact@v7
