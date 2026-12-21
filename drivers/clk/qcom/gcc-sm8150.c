@@ -3848,7 +3848,7 @@ static int gcc_sm8150_probe(struct platform_device *pdev)
 	if (IS_ERR(regmap))
 		return PTR_ERR(regmap);
 
-	if (oneplus_sm8150_machine()) {
+	if (sm8150_android_machine()) {
 		const struct clk_regmap *tbu = &gcc_aggre_noc_pcie_tbu_clk.clkr;
 
 		ret = regmap_read(regmap, tbu->enable_reg, &val);
