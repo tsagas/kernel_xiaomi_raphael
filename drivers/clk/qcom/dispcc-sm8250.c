@@ -1323,7 +1323,7 @@ static int disp_cc_sm8250_probe(struct platform_device *pdev)
 		disp_cc_mdss_mdp_clk_src.freq_tbl =
 			ftbl_disp_cc_sm8150_mdss_mdp_clk_src;
 
-		if (oneplus_sm8150_machine()) {
+		if (sm8150_android_machine()) {
 			disp_cc_mdss_rot_clk_src.freq_tbl =
 				ftbl_disp_cc_sm8150_mdss_rot_clk_src;
 

@@ -271,7 +271,7 @@ static unsigned int qcom_cpufreq_hw_fast_switch(struct cpufreq_policy *policy,
 
 static unsigned int qcom_cpufreq_sm8150_max_freq(unsigned int cpu)
 {
-	if (!oneplus_sm8150_machine())
+	if (!sm8150_android_machine())
 		return UINT_MAX;
 
 	if (cpu < 4)
@@ -283,7 +283,7 @@ static unsigned int qcom_cpufreq_sm8150_max_freq(unsigned int cpu)
 
 static unsigned int qcom_cpufreq_sm8150_min_eff_freq(unsigned int cpu)
 {
-	if (!oneplus_sm8150_machine())
+	if (!sm8150_android_machine())
 		return 0;
 
 	if (cpu < 4)

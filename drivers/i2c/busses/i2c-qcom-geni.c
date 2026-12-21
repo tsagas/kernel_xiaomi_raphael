@@ -1155,7 +1155,7 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return ret;
 
-	if (gi2c->mode == GENI_GPI_DMA && oneplus_sm8150_machine()) {
+	if (gi2c->mode == GENI_GPI_DMA && sm8150_android_machine()) {
 		struct device_node *touch __free(device_node) =
 			of_get_child_by_name(dev->of_node, "touchscreen");
 

@@ -510,7 +510,7 @@ static irqreturn_t arm_smmu_context_fault(int irq, void *dev)
 	if (!(cfi.fsr & ARM_SMMU_CB_FSR_FAULT))
 		return IRQ_NONE;
 
-	if (oneplus_sm8150_machine())
+	if (sm8150_android_machine())
 		ramoops_boot_progress("SMMU fault cb=%d sid=%#x iova=%#lx fsr=%#x fsynr=%#x\n",
 				      idx, cfi.cbfrsynra, cfi.iova, cfi.fsr, cfi.fsynr);
 
@@ -545,7 +545,7 @@ static irqreturn_t arm_smmu_global_fault(int irq, void *dev)
 	if (!gfsr)
 		return IRQ_NONE;
 
-	if (oneplus_sm8150_machine())
+	if (sm8150_android_machine())
 		ramoops_boot_progress("SMMU global fault fsr=%#x syn=%#x/%#x/%#x\n",
 				      gfsr, gfsynr0, gfsynr1, gfsynr2);
 
@@ -1957,7 +1957,7 @@ static void arm_smmu_log_oneplus_streams(struct arm_smmu_device *smmu, const cha
 	struct device_node *np = smmu->dev->of_node;
 	unsigned int i, groups, hits = 0;
 
-	if (!trace_handoff || !smmu->smrs || !oneplus_sm8150_machine() ||
+	if (!trace_handoff || !smmu->smrs || !sm8150_android_machine() ||
 	    !of_device_is_compatible(np, "qcom,sm8150-smmu-500") ||
 	    of_device_is_compatible(np, "qcom,adreno-smmu"))
 		return;

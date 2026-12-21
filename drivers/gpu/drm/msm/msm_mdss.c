@@ -535,7 +535,7 @@ static struct msm_mdss *msm_mdss_init(struct platform_device *pdev, bool is_mdp5
 
 	msm_mdss->irq_controller.parent_irq = irq;
 	/* Firmware can leave the level-triggered line asserted before DPU binds. */
-	msm_mdss->irq_controller.boot_irq_pending = oneplus_sm8150_machine();
+	msm_mdss->irq_controller.boot_irq_pending = sm8150_android_machine();
 	ret = devm_request_irq(&pdev->dev, irq, msm_mdss_irq,
 			       IRQF_NO_AUTOEN | IRQF_NO_THREAD | IRQF_PERF_AFFINE,
 			       dev_name(&pdev->dev), msm_mdss);
