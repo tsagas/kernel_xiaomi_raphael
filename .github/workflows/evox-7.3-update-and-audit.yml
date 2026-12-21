@@ -1,4 +1,4 @@
-name: Part 6 Audit Remaining oneplus_sm8150_machine Sites vs sm8150_android_machine
+name: Part 6B Migrate Generic SM8150 Guards and Final Boot Readiness Check
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  audit-and-migrate-camss-guards:
+  migrate-guards-and-build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout cnb-7.3 Fork
@@ -17,50 +17,81 @@ jobs:
         with:
           fetch-depth: 5
 
-      - name: Migrate Any Remaining CamX and SM8150 Clock Boot Guards to sm8150_android_machine
+      - name: Migrate Generic SM8150 Android Guards to sm8150_android_machine
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import os, re
           from pathlib import Path
 
-          # First inspect include/linux/oneplus/guacamole.h to confirm sm8150_android_machine() exact signature
-          guac_h = Path("include/linux/oneplus/guacamole.h")
-          gtxt = guac_h.read_text(errors="ignore") if guac_h.exists() else ""
-          has_helper = "sm8150_android_machine" in gtxt
+          changed = []
 
-          migrated = []
-          # Safe, strictly generic SM8150 subsystems where oneplus_sm8150_machine() is pure SM8150 Android/CamX gating:
-          # 1. drivers/media/platform/qcom/camss/* (CamX pipeline, CSIPHY, IFE, ICP, JPEG, FD, LRME, flash)
-          # 2. drivers/clk/qcom/{camcc,gcc,videocc,dispcc}-sm8150.c (defer_boot_off / SM8150 clock handoff)
-          # 3. drivers/char/qcom_diag_masks.c (Qualcomm diag compatibility interface)
-          safe_globs = [
-              "drivers/media/platform/qcom/camss/*.[ch]",
-              "drivers/clk/qcom/*sm8150*.[ch]",
-              "drivers/char/qcom_diag_masks.c",
+          # 1. drivers/char/qcom_diag_masks.c: enable /dev/diag compatibility on raphael
+          p = Path("drivers/char/qcom_diag_masks.c")
+          if p.exists():
+              txt = p.read_text()
+              old_block = (
+                  '\tif (!of_machine_is_compatible("oneplus,guacamole") &&\n'
+                  '\t    !of_machine_is_compatible("oneplus,guacamoleb"))\n'
+                  '\t\treturn -ENODEV;'
+              )
+              if old_block in txt:
+                  if "<linux/oneplus/guacamole.h>" not in txt:
+                      txt = txt.replace(
+                          "#include <linux/of.h>",
+                          "#include <linux/of.h>\n#include <linux/oneplus/guacamole.h>",
+                          1,
+                      )
+                  txt = txt.replace(old_block, "\tif (!sm8150_android_machine())\n\t\treturn -ENODEV;", 1)
+                  p.write_text(txt)
+                  changed.append(str(p))
+
+          # 2. Direct oneplus_sm8150_machine() -> sm8150_android_machine() in generic SM8150 drivers
+          #    (dispcc-sm8250 SM8150 rotator freq table, qcom-cpufreq-hw limits,
+          #     i2c-qcom-geni touchscreen GPI DMA quirk, arm-smmu ramoops fault log & handoff trace)
+          direct_files = [
+              "drivers/clk/qcom/dispcc-sm8250.c",
+              "drivers/cpufreq/qcom-cpufreq-hw.c",
+              "drivers/i2c/busses/i2c-qcom-geni.c",
+              "drivers/iommu/arm/arm-smmu/arm-smmu.c",
           ]
+          for rel in direct_files:
+              fp = Path(rel)
+              if fp.exists():
+                  ftxt = fp.read_text()
+                  if "oneplus_sm8150_machine()" in ftxt:
+                      fp.write_text(ftxt.replace("oneplus_sm8150_machine()", "sm8150_android_machine()"))
+                      changed.append(rel)
 
-          if has_helper:
-              for pattern in safe_globs:
-                  for p in sorted(Path(".").glob(pattern)):
-                      if not p.is_file():
-                          continue
-                      txt = p.read_text()
-                      if "oneplus_sm8150_machine()" in txt:
-                          new_txt = txt.replace("oneplus_sm8150_machine()", "sm8150_android_machine()")
-                          # Clean up redundant (sm8150_android_machine() || is_raphael) in camss-camx-flash.c if present
-                          p.write_text(new_txt)
-                          migrated.append(str(p))
+          # 3. drivers/gpu/drm/msm/msm_mdss.c: migrate ONLY boot_irq_pending (stale bootloader splash IRQ)
+          #    while preserving OnePlus-only boot_handoff_rpm seamless DSC panel handoff
+          mdss = Path("drivers/gpu/drm/msm/msm_mdss.c")
+          if mdss.exists():
+              mtxt = mdss.read_text()
+              old_irq = "msm_mdss->irq_controller.boot_irq_pending = oneplus_sm8150_machine();"
+              new_irq = "msm_mdss->irq_controller.boot_irq_pending = sm8150_android_machine();"
+              if old_irq in mtxt:
+                  mdss.write_text(mtxt.replace(old_irq, new_irq, 1))
+                  changed.append(str(mdss))
+
+          # 4. Clean up redundant (sm8150_android_machine() && is_raphael) expression in camss-camx-flash.c
+          flash = Path("drivers/media/platform/qcom/camss/camss-camx-flash.c")
+          if flash.exists():
+              fl_txt = flash.read_text()
+              old_fl = "if ((!sm8150_android_machine() && !is_raphael) ||"
+              new_fl = "if (!sm8150_android_machine() ||"
+              if old_fl in fl_txt:
+                  flash.write_text(fl_txt.replace(old_fl, new_fl, 1))
+                  changed.append(str(flash))
 
           Path("out").mkdir(exist_ok=True)
-          Path("out/migrated-step1.txt").write_text("\n".join(migrated) if migrated else "NONE")
+          Path("out/migrated-part6b.txt").write_text("\n".join(changed) if changed else "ALREADY_MIGRATED")
           PY
 
           if ! git diff --quiet; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add -u
-            git commit -m "soc: qcom: Use sm8150_android_machine for CamX clocks and diag on raphael [skip ci]"
+            git commit -m "treewide: Enable generic SM8150 Android quirks on raphael via sm8150_android_machine [skip ci]"
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
 
@@ -79,7 +110,7 @@ jobs:
           restore-keys: |
             ccache-neptune-raphael-
 
-      - name: Build cnb-7.3 and Emit Strict Sub-7KB Callsite Report
+      - name: Build Final Evolution-X cnb-7.3 AK3 and Run Boot Readiness Audit
         run: |
           set -euo pipefail
           export CCACHE_DIR="$HOME/.cache/ccache"
@@ -171,57 +202,55 @@ jobs:
           cp out/dtbo.img /tmp/ak3/dtbo.img
           (cd /tmp/ak3 && zip -r9 "$OLDPWD/out/EvolutionX-raphael-cnb-7.3-AK3.zip" .)
 
-          # Generate STRICT < 7 KB raw report of:
-          # (1) Files auto-migrated in this run
-          # (2) Exact 4-line context ONLY for remaining non-OnePlus-driver callsites
-          #     (cpufreq, drm/msm, iommu/arm-smmu, input/pm8150b-haptics, mfd/wcd934x, block/zram)
           python3 - <<'PY'
-          import os, re
+          import os, subprocess
           from pathlib import Path
 
-          out = ["## Part 6 Compact Report (Strict <7KB Raw Context)\n"]
+          out = ["## Part 6B Final Port Readiness Report\n"]
 
-          mig = Path("out/migrated-step1.txt")
-          out.append("### 1. Auto-Migrated in Part 6A (CamX + SM8150 Clocks + Diag)\n```text\n" +
+          mig = Path("out/migrated-part6b.txt")
+          out.append("### 1. Generic SM8150 Guards Migrated in Part 6B\n```text\n" +
                      (mig.read_text().strip() if mig.exists() else "NONE") + "\n```\n")
 
-          # Skip known OnePlus-only hardware drivers so report stays under 6.5 KB!
-          skip_names = {"s6sy761.c", "qcom_smbx.c", "bq27xxx_battery_i2c.c", "oneplus_dash.c"}
-          pat = re.compile(r'oneplus_sm8150_machine|of_machine_is_compatible\("oneplus')
+          # Verify all migrated & ported objects exist in out/
+          objs = [
+              "out/drivers/misc/xiaomi_simtray.o",
+              "out/drivers/media/i2c/raphael-camx-sensor.o",
+              "out/drivers/media/i2c/raphael-vcm.o",
+              "out/drivers/media/platform/qcom/camss/camss-camx-sensor.o",
+              "out/drivers/media/platform/qcom/camss/camss-camx-eeprom.o",
+              "out/drivers/media/platform/qcom/camss/camss-camx-actuator.o",
+              "out/drivers/media/platform/qcom/camss/camss-camx-flash.o",
+              "out/drivers/char/qcom_diag_masks.o",
+              "out/drivers/clk/qcom/dispcc-sm8250.o",
+              "out/drivers/cpufreq/qcom-cpufreq-hw.o",
+              "out/drivers/i2c/busses/i2c-qcom-geni.o",
+              "out/drivers/iommu/arm/arm-smmu/arm-smmu.o",
+              "out/drivers/gpu/drm/msm/msm_mdss.o",
+              "out/dtbo.img",
+              "out/EvolutionX-raphael-cnb-7.3-AK3.zip",
+          ]
+          existing = [p for p in objs if Path(p).exists()]
+          missing = [p for p in objs if not Path(p).exists()]
+          ls_out = subprocess.check_output(["ls", "-lh"] + existing, text=True).strip()
+          out.append("### 2. Verified Compiled Objects & Flashable Package\n```text\n" +
+                     ls_out + ("\nMISSING: " + ", ".join(missing) if missing else "\nALL_OBJECTS_PRESENT") + "\n```\n")
 
-          rem = []
-          for sub in ["drivers", "sound", "arch/arm64", "kernel", "mm", "fs", "net"]:
-              sp = Path(sub)
-              if not sp.exists():
-                  continue
-              for p in sorted(sp.rglob("*.[ch]")):
-                  if not p.is_file() or p.name in skip_names or "oneplus" in str(p):
-                      continue
-                  txt = p.read_text(errors="ignore")
-                  if not pat.search(txt):
-                      continue
-                  lines = txt.splitlines()
-                  for i, ln in enumerate(lines):
-                      if pat.search(ln):
-                          ctx = "\n".join(f"  {j+1}: {lines[j].strip()}" for j in range(max(0, i-1), min(len(lines), i+3)))
-                          rem.append(f"{p}:{i+1}\n{ctx}")
-
-          out.append("### 2. Remaining Candidate Callsites (4-line raw context)\n```c\n" +
-                     ("\n---\n".join(rem) or "NONE") + "\n```\n")
-
-          # Also count how many sites ALREADY use sm8150_android_machine()
-          already = []
+          # List all files across tree now utilizing sm8150_android_machine()
+          sm_users = []
           for sub in ["drivers", "sound", "arch/arm64"]:
               sp = Path(sub)
-              if not sp.exists():
-                  continue
-              for p in sorted(sp.rglob("*.[ch]")):
-                  if p.is_file() and "sm8150_android_machine" in p.read_text(errors="ignore"):
-                      already.append(str(p))
-          out.append("### 3. Files Now Using `sm8150_android_machine()` (" + str(len(already)) + " files)\n```text\n" +
-                     "\n".join(already) + "\n```\n")
+              if sp.exists():
+                  for p in sorted(sp.rglob("*.[ch]")):
+                      if p.is_file() and "sm8150_android_machine" in p.read_text(errors="ignore"):
+                          sm_users.append(str(p))
+          out.append(f"### 3. Total Subsystems Using `sm8150_android_machine()` ({len(sm_users)} files)\n```text\n" +
+                     "\n".join(sm_users) + "\n```\n")
 
-          report = "\n".join(out)[:7400] + "\n"
+          cc = subprocess.check_output(["ccache", "-s"], text=True).strip()
+          out.append("### 4. Build Cache Stats\n```text\n" + cc + "\n```\n")
+
+          report = "\n".join(out)[:7000] + "\n"
           Path("out/compact-report.txt").write_text(report)
           Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text(report)
           PY
