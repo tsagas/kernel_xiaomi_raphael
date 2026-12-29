@@ -11,6 +11,7 @@
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/limits.h>
+#include <linux/math64.h>
 #include <linux/minmax.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
@@ -23,11 +24,15 @@
 #include <linux/pstore_ram.h>
 #include <linux/qcom_early_wdt.h>
 #include <linux/reboot.h>
+#include <linux/spinlock.h>
 #include <linux/sched.h>
+#include <linux/sched/clock.h>
 #include <linux/sched/debug.h>
 #include <linux/timekeeping.h>
 #include <linux/utsname.h>
 #include <linux/workqueue.h>
+
+#include <asm/sections.h>
 
 #define WDT_RST				0x04
 #define WDT_EN				0x08
@@ -66,7 +71,19 @@
 #define PMIC_ARB_STATUS_ERR_MASK	GENMASK(3, 1)
 #define PMIC_ARB_TIMEOUT_US		1000U
 
+#define PMIC_ARB_BYTES(n)		((n) - 1U)
+
 #define PM8150_PON_PPID			0x008U
+#define PM8150_ALARM_PPID		0x061U
+#define RTC_ALARM_RW			0x40U
+#define RTC_ALARM_EN_CTL		0x46U
+
+/* Progress marker: done flag, seconds since boot, code offset or stage. */
+#define MARK_DONE			BIT(30)
+#define MARK_SEC_SHIFT			24
+#define MARK_SEC_MAX			63U
+#define MARK_STAGE			0xff0000U
+#define MARK_LOG_SHIFT			8
 #define PON_PS_HOLD_RST_CTL		0x5aU
 #define PON_PS_HOLD_RST_CTL2		0x5bU
 #define PON_SOFT_RB_SPARE		0x8fU
@@ -101,6 +118,10 @@ static void __iomem *early_wdt_base;
 static void __iomem *early_imem_base;
 static void __iomem *early_pon_wr_base;
 static void __iomem *early_pon_rd_base;
+static void __iomem *early_alarm_wr_base;
+static DEFINE_RAW_SPINLOCK(early_mark_lock);
+static u32 early_mark_last;
+static u8 early_mark_log;
 static struct device_node *early_wdt_node;
 static int early_wdt_irq;
 static atomic_t early_wdt_active = ATOMIC_INIT(0);
@@ -197,6 +218,58 @@ static int qcom_early_pon_update_bits(u8 reg, u8 mask, u8 val)
 	return qcom_early_pon_write_byte(reg, (cur & ~mask) | (val & mask));
 }
 
+/*
+ * The alarm registers of the PMIC RTC keep their value in a forced reset, and
+ * the recovery shows them in /proc/driver/rtc. Bit 31 stays clear because the
+ * recovery reads the register as a signed number.
+ */
+static void qcom_early_mark_write(u32 mark)
+{
+	u32 sec;
+
+	if (!early_alarm_wr_base)
+		return;
+
+	guard(raw_spinlock_irqsave)(&early_mark_lock);
+	if (mark)
+		early_mark_last = mark;
+	sec = min_t(u64, div_u64(local_clock(), NSEC_PER_SEC), MARK_SEC_MAX);
+	writel_relaxed(early_mark_last | sec << MARK_SEC_SHIFT,
+		       early_alarm_wr_base + PMIC_ARB_WDATA0);
+	writel_relaxed((PMIC_ARB_OP_EXT_WRITEL << 27) | (RTC_ALARM_RW << 4) |
+		       PMIC_ARB_BYTES(4), early_alarm_wr_base + PMIC_ARB_CMD);
+	/* Wait, so that the marker is out before the marked code runs. */
+	qcom_early_pon_wait_done(early_alarm_wr_base);
+}
+
+void qcom_early_mark(const void *ptr, bool done)
+{
+	unsigned long off = (unsigned long)ptr - (unsigned long)_text;
+
+	if (off >= (unsigned long)_end - (unsigned long)_text ||
+	    off >> 2 >= MARK_STAGE) {
+		qcom_early_mark_stage(EARLY_MARK_MODULE);
+		return;
+	}
+	qcom_early_mark_write(off >> 2 | (done ? MARK_DONE : 0));
+}
+
+void qcom_early_mark_stage(enum qcom_early_mark_stage stage)
+{
+	qcom_early_mark_write(MARK_STAGE | early_mark_log << MARK_LOG_SHIFT | stage);
+}
+
+void qcom_early_mark_log_state(u8 state)
+{
+	early_mark_log = state;
+}
+
+/* Only refresh the time. */
+void qcom_early_mark_alive(void)
+{
+	qcom_early_mark_write(0);
+}
+
 static int qcom_early_pon_arm_reset(void)
 {
 	/* Raphael may not come back from a warm reset. */
@@ -258,6 +331,7 @@ static void __init qcom_early_pon_init(void)
 	void __iomem *core_base, *cnfg_base;
 	int core_idx, chnls_idx, obsrvr_idx, cnfg_idx;
 	u32 ee = 0, ver, apid_count, i, apid = PMIC_ARB_MAX_PERIPHS;
+	u32 alarm_apid = PMIC_ARB_MAX_PERIPHS;
 	resource_size_t wr_off, rd_off;
 
 	pon_np = of_find_compatible_node(NULL, NULL, "qcom,pm8998-pon");
@@ -323,15 +397,32 @@ static void __init qcom_early_pon_init(void)
 			       PMIC_ARB_PPID_MASK;
 			owner = readl_relaxed(cnfg_base + own_off) &
 				SPMI_OWNERSHIP_MASK;
-			if (ppid == PM8150_PON_PPID && owner == ee) {
+			if (owner != ee)
+				continue;
+			if (ppid == PM8150_PON_PPID && apid == PMIC_ARB_MAX_PERIPHS)
 				apid = i;
-				break;
-			}
+			if (ppid == PM8150_ALARM_PPID && alarm_apid == PMIC_ARB_MAX_PERIPHS)
+				alarm_apid = i;
 		}
 	}
 
 	iounmap(cnfg_base);
 	iounmap(core_base);
+
+	wr_off = (resource_size_t)0x10000UL * alarm_apid;
+	if (qcom_early_wdt_raphael_bringup() && alarm_apid < PMIC_ARB_MAX_PERIPHS &&
+	    wr_off + 0x100UL <= resource_size(&chnls_res)) {
+		early_alarm_wr_base = ioremap(chnls_res.start + wr_off, 0x100);
+		/* The marker must not wake or start the phone. */
+		if (early_alarm_wr_base) {
+			writel_relaxed(0, early_alarm_wr_base + PMIC_ARB_WDATA0);
+			writel_relaxed((PMIC_ARB_OP_EXT_WRITEL << 27) |
+				       (RTC_ALARM_EN_CTL << 4),
+				       early_alarm_wr_base + PMIC_ARB_CMD);
+			qcom_early_pon_wait_done(early_alarm_wr_base);
+		}
+		qcom_early_mark_stage(EARLY_MARK_START);
+	}
 
 	if (apid >= PMIC_ARB_MAX_PERIPHS)
 		return;
@@ -538,6 +629,7 @@ static void qcom_early_wdt_show_init(void)
 static int qcom_early_wdt_panic_notify(struct notifier_block *nb,
 				       unsigned long action, void *data)
 {
+	qcom_early_mark_stage(EARLY_MARK_PANIC);
 	ramoops_reset_trace("panic", action);
 	qcom_early_wdt_pet();
 	reboot_mode = qcom_early_wdt_raphael_bringup() ? REBOOT_HARD : REBOOT_WARM;
@@ -570,6 +662,7 @@ static int qcom_reboot_trace(struct notifier_block *nb, unsigned long action, vo
 
 static int qcom_restart_trace(struct notifier_block *nb, unsigned long mode, void *data)
 {
+	qcom_early_mark_stage(EARLY_MARK_RESTART);
 	ramoops_reset_trace("restart", mode);
 	return NOTIFY_DONE;
 }
@@ -643,8 +736,9 @@ void __init qcom_early_wdt_bringup_start(void)
 	if (!qcom_early_wdt_raphael_bringup())
 		return;
 
-	qcom_early_disable_dload_and_sdi();
 	qcom_early_pon_init();
+	qcom_early_disable_dload_and_sdi();
+	qcom_early_mark_stage(EARLY_MARK_SMC_DONE);
 
 	np = of_find_compatible_node(NULL, NULL, "qcom,apss-wdt-sm8150");
 	if (!np)

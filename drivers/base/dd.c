@@ -27,6 +27,7 @@
 #include <linux/async.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/qcom_early_wdt.h>
 #include <linux/pinctrl/devinfo.h>
 #include <linux/pstore_ram.h>
 #include <linux/slab.h>
@@ -680,6 +681,7 @@ static int really_probe(struct device *dev, const struct device_driver *drv)
 	}
 
 re_probe:
+	qcom_early_mark(drv, false);
 	device_set_driver(dev, drv);
 
 	/* If using pinctrl, bind pins now before probing */
@@ -773,6 +775,7 @@ pinctrl_bind_failed:
 	device_links_no_driver(dev);
 	device_unbind_cleanup(dev);
 done:
+	qcom_early_mark(drv, true);
 	return ret;
 }
 

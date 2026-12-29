@@ -24,6 +24,7 @@
 #include <linux/pid.h>
 #include <linux/pid_namespace.h>
 #include <linux/printk.h>
+#include <linux/qcom_early_wdt.h>
 #include <linux/rcupdate.h>
 #include <linux/reboot.h>
 #include <linux/sched.h>
@@ -39,6 +40,12 @@
 #define LOG_SLOT_SIZE	SZ_8M
 #define LOG_SLOTS	8
 #define LOG_LINE_MAX	2048
+
+/* Logger states in the progress marker. */
+#define LOG_STATE_NO_PARTITION	1
+#define LOG_STATE_BUSY		2
+#define LOG_STATE_SAVING	3
+#define LOG_STATE_FAILED	4
 
 static DEFINE_MUTEX(log_lock);
 static struct kmsg_dump_iter log_iter;
@@ -150,8 +157,11 @@ static void raphael_log_flush(void)
 
 	if (!log_file) {
 		ret = raphael_log_open();
-		if (ret == -ENODEV || ret == -EAGAIN)
+		if (ret == -ENODEV || ret == -EAGAIN) {
+			qcom_early_mark_log_state(ret == -ENODEV ?
+						  LOG_STATE_NO_PARTITION : LOG_STATE_BUSY);
 			return;
+		}
 	}
 
 	while (!ret) {
@@ -169,6 +179,7 @@ static void raphael_log_flush(void)
 	}
 	if (!ret && dirty)
 		ret = vfs_fsync(log_file, 0);
+	qcom_early_mark_log_state(ret ? LOG_STATE_FAILED : LOG_STATE_SAVING);
 	if (ret) {
 		log_failed = true;
 		pr_emerg("raphael-bringup: cannot save the log: %d\n", ret);
@@ -184,6 +195,7 @@ static int raphael_bringup_thread(void *unused)
 		msleep(50);
 	}
 
+	qcom_early_mark_stage(EARLY_MARK_TIME_UP);
 	pr_emerg("raphael-bringup: time is up, state of the system follows\n");
 	rcu_read_lock();
 	init = find_task_by_pid_ns(1, &init_pid_ns);
@@ -206,6 +218,14 @@ static void raphael_bringup_expired(struct timer_list *unused)
 }
 
 static DEFINE_TIMER(raphael_bringup_timer, raphael_bringup_expired);
+
+static void raphael_bringup_beat(struct timer_list *timer)
+{
+	qcom_early_mark_alive();
+	mod_timer(timer, jiffies + HZ / 2);
+}
+
+static DEFINE_TIMER(raphael_bringup_beat_timer, raphael_bringup_beat);
 
 static int raphael_bringup_reboot(struct notifier_block *nb, unsigned long action,
 				  void *data)
@@ -234,6 +254,7 @@ static int __init raphael_bringup_init(void)
 	kmsg_dump_rewind(&log_iter);
 	log_deadline = jiffies + CONFIG_RAPHAEL_BRINGUP_SECONDS * HZ;
 	mod_timer(&raphael_bringup_timer, log_deadline + 10 * HZ);
+	mod_timer(&raphael_bringup_beat_timer, jiffies + HZ / 2);
 	register_reboot_notifier(&raphael_bringup_reboot_nb);
 	pr_emerg("raphael-bringup: test boot ends in %d s\n",
 		 CONFIG_RAPHAEL_BRINGUP_SECONDS);

@@ -1385,11 +1385,13 @@ int __init_or_module do_one_initcall(initcall_t fn)
 
 	do_trace_initcall_start(fn);
 	if (system_state < SYSTEM_RUNNING) {
+		qcom_early_mark(fn, false);
 		ramoops_boot_trace("> %pS\n", fn);
 		qcom_early_wdt_pet();
 	}
 	ret = fn();
 	if (system_state < SYSTEM_RUNNING) {
+		qcom_early_mark(fn, true);
 		ramoops_boot_trace("< %pS %d\n", fn, ret);
 		qcom_early_wdt_pet();
 	}
@@ -1517,8 +1519,10 @@ static int run_init_process(const char *init_filename)
 		pr_debug("    %s\n", *p);
 
 	ret = kernel_execve(init_filename, argv_init, envp_init);
-	if (!ret)
+	if (!ret) {
+		qcom_early_mark_stage(EARLY_MARK_INIT);
 		qcom_early_wdt_complete_boot();
+	}
 	return ret;
 }
 
