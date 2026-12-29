@@ -1116,6 +1116,18 @@
 /delete-node/ &rmtfs_mem;
 
 &{/reserved-memory} {
+	/* Between the command DB and SMEM, reserved on the OnePlus 7 as well. */
+	memory@85f40000 {
+		reg = <0x0 0x85f40000 0x0 0xc0000>;
+		no-map;
+	};
+
+	/* Reserved by the 4.14 kernel for the display of the RAM dump mode. */
+	memory@af000000 {
+		reg = <0x0 0xaf000000 0x0 0x1000000>;
+		no-map;
+	};
+
 	cont_splash_mem: memory@9c000000 {
 		reg = <0x0 0x9c000000 0x0 0x02400000>;
 		no-map;
@@ -1222,6 +1234,14 @@
  * Xiaomi's firmware layout. The vendor tree overrides these regions of the
  * reference memory map; the bootloader and the peripheral images rely on it.
  */
+/*
+ * The bootloader and AOP own the memory up to the AOP image. 4.14 reserves
+ * 0x85e00000-0x85f40000, sm8150.dtsi stops at 0x85e40000 and leaves a hole.
+ */
+&xbl_mem {
+	reg = <0x0 0x85d00000 0x0 0x200000>;
+};
+
 &tz_mem {
 	reg = <0x0 0x86200000 0x0 0x5500000>;
 };

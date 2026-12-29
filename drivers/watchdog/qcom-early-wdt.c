@@ -626,6 +626,39 @@ void qcom_early_wdt_abort_handoff(void)
 	ramoops_boot_trace("EARLY_WDT handoff aborted irq=%d\n", early_wdt_irq);
 }
 
+/*
+ * Called from start_kernel() as soon as udelay() works, long before the
+ * initcalls. There is no interrupt yet, so a hang ends in the bite. The
+ * initcall below programs the timer again and adds the bark.
+ */
+void __init qcom_early_wdt_bringup_start(void)
+{
+	struct device_node *np __free(device_node) = NULL;
+	void __iomem *base;
+
+	if (!qcom_early_wdt_raphael_bringup())
+		return;
+
+	qcom_early_disable_dload_and_sdi();
+	qcom_early_pon_init();
+
+	np = of_find_compatible_node(NULL, NULL, "qcom,apss-wdt-sm8150");
+	if (!np)
+		return;
+
+	base = of_iomap(np, 0);
+	if (!base)
+		return;
+
+	writel(0, base + WDT_EN);
+	writel(1, base + WDT_RST);
+	writel(EARLY_WDT_BARK_SEC * WDT_SLEEP_CLK_HZ, base + WDT_BARK_TIME);
+	writel(EARLY_WDT_BARK_SEC * WDT_SLEEP_CLK_HZ, base + WDT_BITE_TIME);
+	writel(1, base + WDT_EN);
+	iounmap(base);
+	ramoops_boot_trace("EARLY_WDT bringup start\n");
+}
+
 static int __init qcom_early_wdt_init(void)
 {
 	struct device_node *np __free(device_node) = NULL;
@@ -663,7 +696,8 @@ static int __init qcom_early_wdt_init(void)
 		       early_imem_base + IMEM_RESTART_REASON_OFF);
 		dsb(sy);
 	}
-	qcom_early_pon_init();
+	if (!early_pon_wr_base)
+		qcom_early_pon_init();
 	atomic_notifier_chain_register(&panic_notifier_list,
 				       &qcom_early_wdt_panic_nb);
 	register_reboot_notifier(&qcom_reboot_nb);

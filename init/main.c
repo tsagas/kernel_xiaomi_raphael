@@ -1177,6 +1177,7 @@ void start_kernel(void)
 		late_time_init();
 	sched_clock_init();
 	calibrate_delay();
+	qcom_early_wdt_bringup_start();
 
 	arch_cpu_finalize_init();
 
