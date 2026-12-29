@@ -114,18 +114,14 @@ jobs:
           supported.versions=
           supported.patchlevels=
           '; }
-          block=/dev/block/bootdevice/by-name/boot;
-          is_slot_device=0;
-          ramdisk_compression=auto;
-          patch_vbmeta_flag=auto;
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
           . tools/ak3-core.sh;
           split_boot;
           flash_boot;
-          if [ -f "$home/dtbo.img" ]; then
-            ui_print "Flashing Linux 7.3 board-id DTBO...";
-            blockdev --setrw /dev/block/bootdevice/by-name/dtbo 2>/dev/null || true;
-            dd if="$home/dtbo.img" of=/dev/block/bootdevice/by-name/dtbo bs=4096;
-          fi;
+          flash_generic dtbo;
           EOF_AK3
 
           cp out/arch/arm64/boot/Image.gz /tmp/ak3/Image.gz
@@ -164,7 +160,7 @@ jobs:
               if "ramoops@" in ln or "android {" in ln:
                   ram_snip.extend(dlines[i:min(len(dlines), i+16)])
                   ram_snip.append("---")
-          out.append("### 3. Verified DTB `ramoops@b0000000` & `firmware/android`\n```dts\n" +
+          out.append("### 3. Verified DTB `ramoops@a1600000` & `firmware/android`\n```dts\n" +
                      "\n".join(ram_snip[:42]) + "\n```\n")
 
           # Read-only check of how cnb-7.3 currently handles skip_initramfs in init/initramfs.c
