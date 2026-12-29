@@ -41,6 +41,7 @@
 
 #define IMEM_RESTART_REASON_OFF		0x65c
 #define IMEM_MAGIC_BOOTLOADER		0x77665500U
+#define IMEM_MAGIC_RECOVERY		0x77665502U
 
 #define PMIC_ARB_VERSION		0x0000U
 #define PMIC_ARB_VERSION_V5_MIN		0x50000000U
@@ -74,6 +75,7 @@
 #define PON_POWER_OFF_WARM_RESET	0x01U
 #define PON_GEN2_REASON_MASK		GENMASK(7, 1)
 #define PON_GEN2_BOOTLOADER		(0x2U << 1)
+#define PON_GEN2_RECOVERY		(0x1U << 1)
 
 #define QCOM_SCM_SVC_BOOT		0x01U
 #define QCOM_SCM_BOOT_SDI_CONFIG	0x09U
@@ -110,6 +112,19 @@ enum boot_rescue_state {
 };
 
 static atomic_t boot_rescue = ATOMIC_INIT(BOOT_RESCUE_IDLE);
+
+/* Test boots of raphael have to end in the recovery, which reads ramoops. */
+static bool qcom_early_wdt_raphael_bringup(void)
+{
+	return IS_ENABLED(CONFIG_RAPHAEL_BRINGUP) &&
+	       of_machine_is_compatible("xiaomi,raphael");
+}
+
+static u32 qcom_early_imem_magic(void)
+{
+	return qcom_early_wdt_raphael_bringup() ? IMEM_MAGIC_RECOVERY :
+						  IMEM_MAGIC_BOOTLOADER;
+}
 
 static int qcom_early_pon_wait_done(void __iomem *chan)
 {
@@ -225,7 +240,8 @@ static void qcom_early_pon_arm_fastboot(void)
 		pr_err("qcom-early-wdt: failed to arm warm reset: %d\n", ret);
 
 	ret = qcom_early_pon_update_bits(PON_SOFT_RB_SPARE, PON_GEN2_REASON_MASK,
-					 PON_GEN2_BOOTLOADER);
+					 qcom_early_wdt_raphael_bringup() ?
+					 PON_GEN2_RECOVERY : PON_GEN2_BOOTLOADER);
 	if (ret)
 		pr_err("qcom-early-wdt: failed to arm bootloader mode: %d\n", ret);
 }
@@ -392,7 +408,7 @@ void qcom_early_wdt_set_fastboot_cookie(void)
 
 	qcom_early_disable_dload_and_sdi();
 	if (early_imem_base)
-		writel(IMEM_MAGIC_BOOTLOADER,
+		writel(qcom_early_imem_magic(),
 		       early_imem_base + IMEM_RESTART_REASON_OFF);
 	dsb(sy);
 }
@@ -435,6 +451,10 @@ void qcom_early_wdt_finish_handoff(void)
 
 static void qcom_clear_bootloader_mode(void)
 {
+	/* A test boot keeps the recovery as its target until it ends. */
+	if (qcom_early_wdt_raphael_bringup())
+		return;
+
 	if (early_pon_wr_base) {
 		int ret;
 
@@ -611,7 +631,7 @@ static int __init qcom_early_wdt_init(void)
 	struct device_node *np __free(device_node) = NULL;
 	struct device_node *imem_np __free(device_node) = NULL;
 
-	if (!oneplus_sm8150_machine())
+	if (!oneplus_sm8150_machine() && !qcom_early_wdt_raphael_bringup())
 		return 0;
 
 	np = of_find_compatible_node(NULL, NULL, "qcom,apss-wdt-sm8150");
@@ -639,7 +659,7 @@ static int __init qcom_early_wdt_init(void)
 	ramoops_boot_trace("EARLY_WDT pre_smc\n");
 	qcom_early_disable_dload_and_sdi();
 	if (early_imem_base) {
-		writel(IMEM_MAGIC_BOOTLOADER,
+		writel(qcom_early_imem_magic(),
 		       early_imem_base + IMEM_RESTART_REASON_OFF);
 		dsb(sy);
 	}

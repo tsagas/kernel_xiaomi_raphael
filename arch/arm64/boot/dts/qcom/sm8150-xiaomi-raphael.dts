@@ -569,6 +569,11 @@
 	mode-recovery = <0x1>;
 };
 
+/* Bring-up: catch a hang from early_initcall on, not only once init runs. */
+&watchdog {
+	qcom,auto-start;
+};
+
 &pon_resin {
 	status = "okay";
 
