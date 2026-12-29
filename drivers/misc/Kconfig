@@ -724,4 +724,17 @@ config XIAOMI_SIMTRAY
 	help
 	  Expose /sys/devices/platform/soc/soc:simtray/status on Xiaomi phones.
 
+config RAPHAEL_BRINGUP
+	bool "End every boot of raphael in the recovery (diagnostics only)"
+	depends on POWER_RESET_QCOM_PON=y && OF
+	help
+	  Panic a fixed time after boot and restart into the recovery without
+	  clearing the RAM, so that ramoops can be read there. The phone can't
+	  be used with this. Say N.
+
+config RAPHAEL_BRINGUP_SECONDS
+	int "Seconds until the test boot ends"
+	depends on RAPHAEL_BRINGUP
+	default 120
+
 endmenu
