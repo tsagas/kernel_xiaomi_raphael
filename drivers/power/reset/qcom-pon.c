@@ -200,8 +200,8 @@ static int qcom_pon_reboot_notify(struct notifier_block *nb,
 	    of_machine_is_compatible("xiaomi,raphael")) {
 		dev_emerg(pon->dev, "raphael-bringup: restart '%s' goes to the recovery\n",
 			  cmd ?: "");
-		reboot_mode = REBOOT_WARM;
-		ret = qcom_pon_set_ps_hold_type(pon, PON_POWER_OFF_WARM_RESET);
+		reboot_mode = REBOOT_HARD;
+		ret = qcom_pon_set_ps_hold_type(pon, PON_POWER_OFF_HARD_RESET);
 		if (ret)
 			dev_err(pon->dev, "failed to configure PS_HOLD reset: %d\n", ret);
 		qcom_pon_arm_recovery(pon);
@@ -645,6 +645,9 @@ static int qcom_pon_probe(struct platform_device *pdev)
 					     "failed to register PON reboot notifier\n");
 
 		error = qcom_pon_set_ps_hold_type(pon,
+						  IS_ENABLED(CONFIG_RAPHAEL_BRINGUP) &&
+						  of_machine_is_compatible("xiaomi,raphael") ?
+						  PON_POWER_OFF_HARD_RESET :
 						  PON_POWER_OFF_WARM_RESET);
 		if (error)
 			dev_warn(&pdev->dev,

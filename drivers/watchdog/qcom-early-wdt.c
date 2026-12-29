@@ -73,6 +73,7 @@
 #define PON_RESET_EN			BIT(7)
 #define PON_POWER_OFF_MASK		0x0fU
 #define PON_POWER_OFF_WARM_RESET	0x01U
+#define PON_POWER_OFF_HARD_RESET	0x07U
 #define PON_GEN2_REASON_MASK		GENMASK(7, 1)
 #define PON_GEN2_BOOTLOADER		(0x2U << 1)
 #define PON_GEN2_RECOVERY		(0x1U << 1)
@@ -196,8 +197,11 @@ static int qcom_early_pon_update_bits(u8 reg, u8 mask, u8 val)
 	return qcom_early_pon_write_byte(reg, (cur & ~mask) | (val & mask));
 }
 
-static int qcom_early_pon_arm_warm_reset(void)
+static int qcom_early_pon_arm_reset(void)
 {
+	/* Raphael may not come back from a warm reset. */
+	u8 type = qcom_early_wdt_raphael_bringup() ? PON_POWER_OFF_HARD_RESET :
+						     PON_POWER_OFF_WARM_RESET;
 	int ret, enable_ret;
 	u8 ctl, ctl2;
 
@@ -209,7 +213,7 @@ static int qcom_early_pon_arm_warm_reset(void)
 	if (ret)
 		return ret;
 
-	if ((ctl & PON_POWER_OFF_MASK) == PON_POWER_OFF_WARM_RESET &&
+	if ((ctl & PON_POWER_OFF_MASK) == type &&
 	    (ctl2 & PON_RESET_EN))
 		return 0;
 
@@ -220,7 +224,7 @@ static int qcom_early_pon_arm_warm_reset(void)
 	/* Wait 10 PMIC sleep clock cycles (~305 us) plus 50% margin. */
 	udelay(500);
 
-	ctl = (ctl & ~PON_POWER_OFF_MASK) | PON_POWER_OFF_WARM_RESET;
+	ctl = (ctl & ~PON_POWER_OFF_MASK) | type;
 	ret = qcom_early_pon_write_byte(PON_PS_HOLD_RST_CTL, ctl);
 	enable_ret = qcom_early_pon_write_byte(PON_PS_HOLD_RST_CTL2, ctl2 | PON_RESET_EN);
 
@@ -235,9 +239,9 @@ static void qcom_early_pon_arm_fastboot(void)
 	if (!early_pon_wr_base || !early_pon_rd_base)
 		return;
 
-	ret = qcom_early_pon_arm_warm_reset();
+	ret = qcom_early_pon_arm_reset();
 	if (ret)
-		pr_err("qcom-early-wdt: failed to arm warm reset: %d\n", ret);
+		pr_err("qcom-early-wdt: failed to arm the reset: %d\n", ret);
 
 	ret = qcom_early_pon_update_bits(PON_SOFT_RB_SPARE, PON_GEN2_REASON_MASK,
 					 qcom_early_wdt_raphael_bringup() ?
@@ -536,7 +540,7 @@ static int qcom_early_wdt_panic_notify(struct notifier_block *nb,
 {
 	ramoops_reset_trace("panic", action);
 	qcom_early_wdt_pet();
-	reboot_mode = REBOOT_WARM;
+	reboot_mode = qcom_early_wdt_raphael_bringup() ? REBOOT_HARD : REBOOT_WARM;
 	qcom_early_pon_arm_fastboot();
 	qcom_early_wdt_set_fastboot_cookie();
 
