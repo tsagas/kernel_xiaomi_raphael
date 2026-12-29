@@ -753,6 +753,8 @@ static int __init skip_initramfs_param(char *str)
 {
 	if (*str)
 		return 0;
+	if (strstr(boot_command_line, "androidboot.super_partition="))
+		return 1;
 	do_skip_initramfs = true;
 	return 1;
 }
